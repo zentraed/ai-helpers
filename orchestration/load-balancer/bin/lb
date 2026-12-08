@@ -1,0 +1,5 @@
+#!/bin/sh
+# The lb command line, usable from any folder.
+LB_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+export PYTHONPATH="$LB_DIR${PYTHONPATH:+:$PYTHONPATH}"
+exec "${LB_PYTHON:-/opt/homebrew/bin/python3}" -m lb "$@"

@@ -1,0 +1,288 @@
+"""Tests for the load balancer. Run: python3 -m unittest discover -s tests
+
+No real CLI is called: adapters get recorded output, and end-to-end tests use
+small fake CLI scripts.
+"""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from lb import state as st  # noqa: E402
+from lb.adapters import (AntigravityAdapter, ClaudeAdapter, CodexAdapter, JobOptions,  # noqa: E402
+                         _sandbox_as_config, codex_windows, parse_resets_in)
+from lb.config import Account, Config, Settings  # noqa: E402
+from lb.router import plan  # noqa: E402
+from lb.runner import JobRequest, execute, format_response  # noqa: E402
+
+NOW = 1_800_000_000.0
+
+CLAUDE_OK = "\n".join(json.dumps(x) for x in [
+    {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {
+        "five_hour": {"utilization": 0.02, "resetsAt": NOW + 3600, "status": "allowed"},
+        "seven_day": {"utilization": 0.4, "resetsAt": NOW + 86400, "status": "allowed"}}}},
+    {"type": "system", "subtype": "init", "model": "claude-haiku-5-5"},
+    {"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}},
+    {"type": "result", "subtype": "success", "is_error": False, "result": "ok", "num_turns": 1,
+     "session_id": "sess-1", "total_cost_usd": 0.003},
+])
+
+AGY_LIMIT_STDOUT = (
+    "error: Third-party quota reached. Resets in 98h13m1s.\n"
+    'AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Resets in 98h13m1s.",'
+    '"status":"RESOURCE_EXHAUSTED","error_code":429}\n'
+    '{"conversation_id":"c1","status":"ERROR","response":"","error":"Third-party quota reached. '
+    'Resets in 98h13m1s.","num_turns":1,"usage":{"output_tokens":0}}\n'
+)
+
+AGY_USAGE = {"command": {"data": {"groups": [
+    {"name": "Gemini Models", "buckets": [
+        {"window": "weekly", "remaining_fraction": 0.6, "reset_time": "2026-12-13T05:07:19Z"},
+        {"window": "5h", "remaining_fraction": 0.98, "reset_time": "2026-12-08T01:31:47Z"}]},
+    {"name": "Claude and GPT models", "buckets": [
+        {"window": "weekly", "remaining_fraction": 0, "reset_time": "2026-12-11T23:09:55Z"},
+        {"window": "5h", "disabled": True, "remaining_fraction": 1}]}]}}}
+
+
+def acct(id_, platform, **kw):
+    return Account(id=id_, platform=platform, command=kw.pop("command", platform), **kw)
+
+
+def cfg_of(*accounts, **settings):
+    return Config(settings=Settings(**settings), accounts=list(accounts))
+
+
+def windows(pct5, pctw, resets=NOW + 3600):
+    return {"5h": {"pct": pct5, "resets_at": resets}, "weekly": {"pct": pctw, "resets_at": resets}}
+
+
+def state_of(**groups):
+    """state_of(acct_id={"default": windows(...)})"""
+    return {"accounts": {a: {"groups": {g: {"windows": w, "updated_at": NOW} for g, w in gs.items()},
+                             "cooldowns": {}} for a, gs in groups.items()}}
+
+
+class AdapterTests(unittest.TestCase):
+    def test_claude_success_and_windows(self):
+        out = ClaudeAdapter().parse(acct("c", "claude"), None, CLAUDE_OK, "", 0, Path("."))
+        self.assertTrue(out.ok)
+        self.assertEqual(out.text, "ok")
+        self.assertEqual(out.session_id, "sess-1")
+        self.assertEqual(out.windows["5h"]["pct"], 2.0)
+        self.assertEqual(out.windows["weekly"]["pct"], 40.0)
+
+    def test_claude_rejected_is_rate_limited(self):
+        lines = [
+            {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": NOW + 600}},
+            {"type": "result", "subtype": "success", "is_error": True,
+             "result": "You've hit your limit", "num_turns": 1},
+        ]
+        out = ClaudeAdapter().parse(acct("c", "claude"), None,
+                                    "\n".join(map(json.dumps, lines)), "", 1, Path("."))
+        self.assertFalse(out.ok)
+        self.assertTrue(out.rate_limited)
+        self.assertEqual(out.retry_at, NOW + 600)
+        self.assertFalse(out.started_work)
+
+    def test_claude_build_review_mode(self):
+        a = acct("c", "claude", mode_args={"review": ["--permission-mode", "plan"]})
+        spec = ClaudeAdapter().build(a, "claude-opus-5-5", "high", "hi", Path("."), Path("."),
+                                     JobOptions(mode="review", allowed_tools=["Bash(git status*)"],
+                                                max_budget_usd=2))
+        self.assertIn("plan", spec.argv)
+        self.assertEqual(spec.argv[-2:], ["--allowedTools", "Bash(git status*)"])
+        self.assertIn("--effort", spec.argv)
+        self.assertEqual(spec.stdin_text, "hi")
+
+    def test_agy_quota_error(self):
+        out = AntigravityAdapter().parse(acct("a", "antigravity"), None, AGY_LIMIT_STDOUT, "", 0, Path("."))
+        self.assertFalse(out.ok)
+        self.assertTrue(out.rate_limited)
+        self.assertFalse(out.started_work)
+        self.assertAlmostEqual(out.retry_at - time.time(), 98 * 3600 + 13 * 60 + 1, delta=5)
+
+    def test_agy_denied_permissions_is_failure(self):
+        stdout = '{"conversation_id":"c","status":"SUCCESS","response":"","denied_actions":["read_file"]}\n'
+        out = AntigravityAdapter().parse(acct("a", "antigravity"), None, stdout, "", 0, Path("."))
+        self.assertFalse(out.ok)
+        self.assertIn("dangerously-skip-permissions", out.error)
+
+    def test_agy_build_never_passes_effort(self):
+        spec = AntigravityAdapter().build(acct("a", "antigravity"), "gemini-4-neon-high", "high",
+                                          "hi", Path("."), Path("."), JobOptions())
+        self.assertNotIn("--effort", spec.argv)
+        self.assertEqual(spec.argv[-2:], ["-p", "hi"])
+
+    def test_agy_usage_groups(self):
+        groups = dict(AntigravityAdapter.windows_from_usage(AGY_USAGE))
+        self.assertAlmostEqual(groups["Gemini Models"]["weekly"]["pct"], 40.0)
+        self.assertEqual(groups["Claude and GPT models"]["weekly"]["pct"], 100.0)
+        self.assertTrue(groups["Claude and GPT models"]["5h"]["disabled"])
+
+    def test_codex_windows(self):
+        w, reached = codex_windows({"primary": {"used_percent": 24.0, "window_minutes": 10080,
+                                                "resets_at": 5}, "secondary": None,
+                                    "rate_limit_reached_type": None})
+        self.assertEqual(w, {"weekly": {"pct": 24.0, "resets_at": 5, "disabled": False}})
+        self.assertFalse(reached)
+
+    def test_codex_resume_uses_config_sandbox(self):
+        self.assertEqual(_sandbox_as_config(["-s", "workspace-write", "--x"]),
+                         ["-c", 'sandbox_mode="workspace-write"', "--x"])
+        a = acct("x", "codex", mode_args={"edit": ["-s", "workspace-write"]})
+        spec = CodexAdapter().build(a, None, None, "p", Path("/w"), Path("/j"),
+                                    JobOptions(resume_session="S1"))
+        self.assertEqual(spec.argv[:4], ["codex", "exec", "resume", "S1"])
+        self.assertNotIn("-s", spec.argv)
+        self.assertNotIn("-C", spec.argv)
+
+    def test_resets_in(self):
+        self.assertAlmostEqual(parse_resets_in("Resets in 2h5m") - time.time(), 7500, delta=5)
+        self.assertIsNone(parse_resets_in("no time here"))
+
+
+class RouterTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = cfg_of(
+            acct("claude-main", "claude"),
+            acct("codex-main", "codex"),
+            acct("agy", "antigravity", quota_groups={"gemini": "Gemini", "*": "3p"}))
+
+    def test_balance_picks_least_used(self):
+        s = state_of(**{"claude-main": {"default": windows(10, 60)},
+                        "codex-main": {"default": windows(5, 24)}})
+        p = plan(self.cfg, s, {"claude": ["opus"], "codex": ["gpt-6.2-sol"]}, {}, now=NOW)
+        self.assertEqual(p.candidates[0].account.id, "codex-main")
+        self.assertIn("claude-main/opus", p.explain(p.candidates[0]))
+
+    def test_ordered_prefers_first_platform(self):
+        s = state_of(**{"claude-main": {"default": windows(10, 60)},
+                        "codex-main": {"default": windows(5, 24)}})
+        p = plan(self.cfg, s, {"claude": ["opus"], "codex": []}, {}, strategy="ordered", now=NOW)
+        self.assertEqual(p.candidates[0].account.id, "claude-main")
+
+    def test_agy_falls_back_within_platform_by_quota_group(self):
+        s = state_of(agy={"3p": windows(0, 100), "Gemini": windows(2, 39)})
+        p = plan(self.cfg, s, {"antigravity": ["claude-opus-5-5-high", "gemini-4-neon-high"]}, {}, now=NOW)
+        self.assertEqual(p.candidates[0].model, "gemini-4-neon-high")
+        self.assertEqual(p.skipped[0].model, "claude-opus-5-5-high")
+
+    def test_cooldown_blocks(self):
+        s = state_of(**{"codex-main": {"default": windows(1, 1)}})
+        s["accounts"]["codex-main"]["cooldowns"]["default"] = {"until": NOW + 60, "reason": "429"}
+        p = plan(self.cfg, s, {"codex": []}, {}, now=NOW)
+        self.assertEqual(p.candidates, [])
+        self.assertIn("cooling down", p.skipped[0].reason)
+
+    def test_reset_window_counts_as_zero_and_unknown_is_estimate(self):
+        s = state_of(**{"codex-main": {"default": windows(99, 99, resets=NOW - 1)}})
+        p = plan(self.cfg, s, {"codex": [], "claude": []}, {}, now=NOW)
+        self.assertEqual(p.candidates[0].account.id, "codex-main")
+        self.assertFalse(p.candidates[1].known)
+
+    def test_running_jobs_add_penalty(self):
+        s = state_of(**{"claude-main": {"default": windows(10, 10)},
+                        "codex-main": {"default": windows(12, 12)}})
+        p = plan(self.cfg, s, {"claude": [], "codex": []}, {"claude-main": 1}, now=NOW)
+        self.assertEqual(p.candidates[0].account.id, "codex-main")
+
+    def test_effort_suffix(self):
+        p = plan(self.cfg, state_of(), {"codex": ["gpt-6.2-sol:high"]}, {}, now=NOW)
+        self.assertEqual((p.candidates[0].model, p.candidates[0].effort), ("gpt-6.2-sol", "high"))
+
+
+FAKE_AGY_LIMITED = r"""#!/bin/sh
+cat <<'EOF'
+AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"short_error":"quota. Resets in 1h"}
+{"conversation_id":"c","status":"ERROR","response":"","error":"quota reached. Resets in 1h","usage":{"output_tokens":0}}
+EOF
+"""
+
+FAKE_CLAUDE = r"""#!/bin/sh
+prompt=$(cat)
+printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":9999999999}}}}'
+printf '{"type":"result","subtype":"success","is_error":false,"result":"echo: %s cwd=%s","num_turns":1,"session_id":"s9"}\n' "$prompt" "$(pwd)"
+"""
+
+FAKE_SLOW = "#!/bin/sh\ncat >/dev/null\nsleep 30\n"
+
+
+class EndToEndTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        os.environ["LB_HOME"] = str(self.home / "lbhome")
+        os.environ.pop("LB_DEPTH", None)
+        self.work = self.home / "work"
+        self.work.mkdir()
+
+    def tearDown(self):
+        os.environ.pop("LB_HOME", None)
+        self.tmp.cleanup()
+
+    def fake(self, name, body):
+        p = self.home / name
+        p.write_text(textwrap.dedent(body))
+        p.chmod(p.stat().st_mode | stat.S_IEXEC)
+        return str(p)
+
+    def test_failover_from_rate_limited_account(self):
+        cfg = cfg_of(acct("agy", "antigravity", command=self.fake("agy", FAKE_AGY_LIMITED)),
+                     acct("claude-main", "claude", command=self.fake("claude", FAKE_CLAUDE)),
+                     poll_cache_sec=10**9)
+        # Make agy look emptier so it is tried first.
+        st.record_windows("agy", "default", windows(0, 0, resets=time.time() + 3600), "test")
+        st.record_windows("claude-main", "default", windows(30, 30, resets=time.time() + 3600), "test")
+        res = execute(JobRequest(prompt="hello", cwd=str(self.work),
+                                 prefs={"antigravity": [], "claude": []}), cfg=cfg)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["account"], "claude-main")
+        self.assertEqual(len(res["attempts"]), 2)
+        self.assertIn("echo: hello", res["text"])
+        self.assertIn("cwd=" + str(self.work).replace("/private", ""), res["text"].replace("/private", ""))
+        cds = st.read_state()["accounts"]["agy"]["cooldowns"]
+        self.assertGreater(cds["default"]["until"], time.time() + 3000)
+        header = format_response(res)
+        self.assertTrue(header.startswith("[lb] job="))
+        self.assertIn("account=claude-main", header)
+        self.assertIn("failed over from agy", header)
+        # usage seen during the job was recorded
+        self.assertEqual(st.read_state()["accounts"]["claude-main"]["groups"]["default"]["source"], "job")
+
+    def test_nested_jobs_refused(self):
+        os.environ["LB_DEPTH"] = "1"
+        try:
+            res = execute(JobRequest(prompt="x", cwd=str(self.work)), cfg=cfg_of(acct("c", "claude")))
+        finally:
+            os.environ.pop("LB_DEPTH")
+        self.assertFalse(res["ok"])
+        self.assertIn("nested", res["error"])
+
+    def test_timeout_kills_job(self):
+        cfg = cfg_of(acct("c", "claude", command=self.fake("slow", FAKE_SLOW)), poll_cache_sec=10**9)
+        t0 = time.time()
+        res = execute(JobRequest(prompt="x", cwd=str(self.work), timeout_sec=1), cfg=cfg)
+        self.assertLess(time.time() - t0, 15)
+        self.assertFalse(res["ok"])
+        self.assertIn("timed out", res["error"])
+
+    def test_edit_lock_blocks_second_job_in_same_folder(self):
+        from lb.runner import LBError, cwd_lock
+        with cwd_lock(self.work, "job-A"):
+            with self.assertRaises(LBError) as ctx:
+                with cwd_lock(self.work, "job-B"):
+                    pass
+            self.assertIn("job-A", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

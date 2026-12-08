@@ -1,0 +1,6 @@
+#!/bin/sh
+# Launch the load balancer's MCP server (stdio). Registered with Claude Code, Codex and agy.
+# Optional: LB_MCP_WAIT_SEC (seconds run_job waits before returning a job id).
+LB_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+export PYTHONPATH="$LB_DIR${PYTHONPATH:+:$PYTHONPATH}"
+exec "${LB_PYTHON:-/opt/homebrew/bin/python3}" -m lb mcp

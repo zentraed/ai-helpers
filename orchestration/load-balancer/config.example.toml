@@ -1,0 +1,55 @@
+# Load balancer config. Copy to config.toml (this folder) or ~/.config/lb/config.toml.
+
+[settings]
+cap_pct = 95               # skip a quota group whose busiest window is at/above this %
+stale_after_sec = 1800     # usage older than this counts as unknown
+unknown_pct = 50           # load assumed when usage is unknown
+inflight_penalty_pct = 5   # added per job already running on an account
+default_timeout_sec = 1800
+poll_cache_sec = 120       # re-read usage sources at most this often
+max_depth = 1              # jobs started by the balancer may not start more jobs
+strategy = "balance"       # or "ordered"
+
+# ---------------------------------------------------------------- Claude Code
+[[accounts]]
+id = "claude-main"
+platform = "claude"
+command = "claude"
+default_model = "claude-sonnet-5-5"
+# A second Claude login lives in its own folder:
+# env = { CLAUDE_CONFIG_DIR = "~/.claude-second" }
+# Long-lived token from `claude setup-token`, read from the Keychain item below.
+# If the item is missing, jobs use the normal sign-in (which expires).
+# env_keychain = { CLAUDE_CODE_OAUTH_TOKEN = "lb-claude-main" }
+probe_model = "haiku"
+probe_when_stale = true    # Claude has no usage command: a tiny prompt reveals it
+[accounts.mode_args]
+edit = ["--permission-mode", "auto"]
+review = ["--permission-mode", "plan"]
+
+# ---------------------------------------------------------------- Codex
+[[accounts]]
+id = "codex-main"
+platform = "codex"
+command = "codex"
+default_model = "gpt-6.2-sol"
+probe_model = "gpt-6-luna"
+probe_when_stale = false   # usage is read from Codex's own session logs instead
+[accounts.mode_args]
+edit = ["-s", "workspace-write"]
+review = ["-s", "read-only"]
+
+# ---------------------------------------------------------------- Antigravity
+[[accounts]]
+id = "antigravity-main"
+platform = "antigravity"
+command = "agy"
+default_model = "gemini-4-neon-medium"
+[accounts.mode_args]
+# Headless agy stops after a few tool calls without this and still exits 0.
+edit = ["--dangerously-skip-permissions"]
+review = ["--mode", "plan"]
+# Antigravity meters Gemini and third-party (Claude/GPT) models separately.
+[accounts.quota_groups]
+"gemini" = "Gemini Models"
+"*" = "Claude and GPT models"

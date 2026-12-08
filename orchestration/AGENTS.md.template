@@ -82,13 +82,61 @@ project's own rules, or delete them.
 - <Pinned-baseline tests compare exact outputs; if they change, explain why rather than re-pinning.>
 - <Don't edit vendored code in `src/<package>/_vendor/` beyond import paths.>
 
-## Launching Agy and Codex jobs
+## Launching Agy, Codex and Claude Code jobs
 
 Run these commands from the repository root. Read this file before dispatching;
 include the task, owned files, verification steps, and "Do not commit or push"
 in each implementation prompt unless the user has explicitly authorized those
 actions. Launch delegated jobs only when requested. Give concurrent jobs
 non-overlapping file ownership and preserve existing working-tree changes.
+
+### Through the load balancer (preferred)
+
+When the `lb` MCP tools (`run_job`, `job_result`, `usage_status`,
+`route_preview`) or the `lb` command are available, launch every job through
+them. The balancer runs the job on whichever Claude Code, Codex or Agy account
+has the most usage left, retries on another account if the first is rate
+limited before starting, and keeps each job's raw output under
+`~/.lb/jobs/<job id>/`. Use the direct CLI commands in the sections below only
+when `lb` is unavailable (`lb doctor` fails) or the user asks for a specific
+account and launch.
+
+Calling `run_job` (the `lb run` options have the same names):
+
+- `prompt`: the same content as a direct launch (task, owned files, env,
+  checks, "Do not commit or push").
+- `cwd`: the absolute path of the repository root, or of the job's worktree.
+- `mode`: `edit` (may change files in `cwd`) or `review` (read-only). Review
+  prompts still say "Report findings only. Do not edit."; Agy in review mode
+  otherwise writes a plan and asks for approval.
+- `prefs`: platform -> model IDs in order of preference, using the models and
+  starting efforts from the sections below. Claude and Codex models take an
+  effort suffix; Agy model IDs already include it. Leave out a platform to
+  exclude it, for example:
+  `{"claude": ["claude-opus-5-5:high"], "codex": ["gpt-6.2-sol:high"], "antigravity": ["gemini-4-neon-high"]}`.
+- `timeout_sec`: 1800 by default; pass 3600 for long implementation jobs.
+- `strategy`: `balance` (default, the least-used account wins) or `ordered`
+  (the first listed platform wins while it has room).
+
+Reading the reply: it starts with `[lb]` lines giving the job id, platform,
+account, model, session and the reason for the choice, then `---`, then the
+agent's final message. If the reply says `status=running`, call `job_result`
+with the job id until it finishes. Report the job id, account and model with
+the result. For a follow-up in the same conversation, call `run_job` with
+`account` and `resume_session` taken from the header.
+
+Rules specific to the balancer:
+
+- One edit job per working directory at a time: a second edit job in the same
+  `cwd` is refused. Give concurrent edit jobs separate git worktrees
+  (`git worktree add ../<repo>-<job> -b <branch>`), each with its own files.
+- Agy edit jobs run with permissions skipped, so the prompt is the only limit
+  on what Agy touches: name the owned and forbidden paths explicitly.
+- Jobs started by the balancer cannot start further balancer jobs.
+- "no account available" means every preferred model is at its usage cap or
+  cooling down after a rate limit: check `usage_status`, then widen `prefs` or
+  wait. Don't fall back to a direct launch without asking the user.
+- After a job, still check `git status` in every repo the job could touch.
 
 ### Agy CLI
 

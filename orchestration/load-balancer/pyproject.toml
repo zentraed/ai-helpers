@@ -1,0 +1,16 @@
+[project]
+name = "lb"
+version = "0.1.0"
+description = "Route Claude Code, Codex and Antigravity jobs across accounts by usage"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+lb = "lb.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["lb"]
