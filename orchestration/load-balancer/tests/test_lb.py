@@ -195,6 +195,36 @@ class RouterTests(unittest.TestCase):
         p = plan(self.cfg, s, {"claude": [], "codex": []}, {"claude-main": 1}, now=NOW)
         self.assertEqual(p.candidates[0].account.id, "codex-main")
 
+    def test_sooner_weekly_reset_wins_at_equal_usage(self):
+        # Same 40% used; claude's week resets in 1 day, codex's in 6: use claude's before it's lost.
+        s = state_of(**{"claude-main": {"default": {"weekly": {"pct": 40, "resets_at": NOW + 86400}}},
+                        "codex-main": {"default": {"weekly": {"pct": 40, "resets_at": NOW + 6 * 86400}}}})
+        p = plan(self.cfg, s, {"codex": [], "claude": []}, {}, now=NOW)
+        self.assertEqual(p.candidates[0].account.id, "claude-main")
+        self.assertAlmostEqual(p.candidates[0].room, 0.6 * 7, places=2)
+
+    def test_bigger_plan_wins_at_equal_usage(self):
+        cfg = cfg_of(acct("claude-main", "claude"), acct("codex-main", "codex", capacity=5))
+        s = state_of(**{"claude-main": {"default": windows(30, 30)},
+                        "codex-main": {"default": windows(30, 30)}})
+        p = plan(cfg, s, {"claude": [], "codex": []}, {}, now=NOW)
+        self.assertEqual(p.candidates[0].account.id, "codex-main")
+        self.assertIn("5x plan", p.candidates[0].detail)
+
+    def test_tightest_window_decides(self):
+        # Plenty of weekly room, but the 5h window is nearly spent with hours to go.
+        s = state_of(**{"claude-main": {"default": {
+            "5h": {"pct": 90, "resets_at": NOW + 4 * 3600},
+            "weekly": {"pct": 10, "resets_at": NOW + 86400}}},
+            "codex-main": {"default": windows(50, 50, resets=NOW + 3 * 86400)}})
+        p = plan(self.cfg, s, {"claude": [], "codex": []}, {}, now=NOW)
+        self.assertEqual(p.candidates[0].account.id, "codex-main")
+
+    def test_capacity_per_quota_group(self):
+        a = acct("agy", "antigravity", quota_groups={"gemini": "Gemini", "*": "3p"},
+                 capacity={"Gemini": 2, "*": 1})
+        self.assertEqual((a.capacity_for("Gemini"), a.capacity_for("3p")), (2.0, 1.0))
+
     def test_effort_suffix(self):
         p = plan(self.cfg, state_of(), {"codex": ["gpt-6.2-sol:high"]}, {}, now=NOW)
         self.assertEqual((p.candidates[0].model, p.candidates[0].effort), ("gpt-6.2-sol", "high"))

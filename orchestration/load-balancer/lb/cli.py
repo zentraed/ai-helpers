@@ -117,7 +117,7 @@ def cmd_route(args) -> int:
     if not p.candidates:
         print("NONE")
     for i, c in enumerate(p.candidates):
-        print(f"{'->' if i == 0 else '  '} {c.label:45} load {c.load_pct:5.1f}%  {c.detail}"
+        print(f"{'->' if i == 0 else '  '} {c.label:45} room {c.room:5.2f}  {c.detail}"
               + ("" if c.known else "  (estimate)"))
     for s in p.skipped:
         print(f"   x {s.account_id}/{s.model or 'default'}: {s.reason}")

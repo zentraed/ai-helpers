@@ -52,9 +52,18 @@ class Account:
     # Model-name prefix -> quota group name (Antigravity meters Gemini and
     # third-party models separately). "*" is the fallback.
     quota_groups: dict[str, str] = field(default_factory=dict)
+    # How big this account's plan is next to a base paid plan (Claude Pro,
+    # ChatGPT Plus, Google AI Pro = 1). A 5x plan is 5: the same % used leaves
+    # five times as much work. A table sets it per quota group ("*" = fallback).
+    capacity: float | dict[str, float] = 1.0
     probe_model: str | None = None
     probe_when_stale: bool = False
     enabled: bool = True
+
+    def capacity_for(self, group: str) -> float:
+        if isinstance(self.capacity, dict):
+            return float(self.capacity.get(group, self.capacity.get("*", 1.0)))
+        return float(self.capacity)
 
     def quota_group(self, model: str | None) -> str:
         if not self.quota_groups:

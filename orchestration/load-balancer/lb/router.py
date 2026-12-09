@@ -14,14 +14,24 @@ For every enabled account on a listed platform, the router takes the first
 model whose quota group is not cooling down or at the cap. That gives one
 candidate per account. Then:
 
-  strategy "balance" (default): lowest load wins; ties go to the higher
+  strategy "balance" (default): most room wins; ties go to the higher
       preference rank, then to the platform listed first.
-  strategy "ordered": platform listed first wins; load only breaks ties
+  strategy "ordered": platform listed first wins; room only breaks ties
       between accounts on the same platform.
 
-Load = the busiest window (5h or weekly) of the model's quota group, plus a
-small penalty per job already running on that account. Unknown or stale
-usage counts as settings.unknown_pct.
+Room measures how much work an account can take before its quotas reset,
+so different reset days and plan sizes are compared fairly. For each usage
+window (5h, weekly) of the model's quota group:
+
+    pace = share of the quota left / share of the window's time left
+
+1 means on track to use exactly the whole quota by the reset; above 1 means
+quota will go unused unless it gets more work (a weekly quota resetting
+tomorrow with half left scores about 3.5). The tightest window decides, and
+the result is multiplied by the account's plan capacity (a 5x plan has five
+times the room at the same pace). Each job already running on the account
+takes inflight_penalty_pct / capacity points off the quota left. Unknown or
+stale usage counts as unknown_pct used, half way through the window.
 """
 from __future__ import annotations
 
@@ -38,9 +48,9 @@ class Candidate:
     effort: str | None
     rank: int               # 0 = caller's first choice on that platform
     platform_order: int
-    load_pct: float
+    room: float             # higher = more spare quota before reset (see above)
     known: bool
-    detail: str             # e.g. "5h 12% / weekly 40%"
+    detail: str             # e.g. "5h 12% / weekly 40% resets 3.9d"
 
     @property
     def label(self) -> str:
@@ -63,10 +73,10 @@ class Plan:
     skipped: list[Skipped] = field(default_factory=list)
 
     def explain(self, chosen: Candidate) -> str:
-        parts = [f"{chosen.label} load {chosen.load_pct:.0f}% ({chosen.detail})"]
+        parts = [f"{chosen.label} room {chosen.room:.2f} ({chosen.detail})"]
         others = [c for c in self.candidates if c is not chosen]
         if others:
-            parts.append("over " + ", ".join(f"{c.label} {c.load_pct:.0f}%" for c in others))
+            parts.append("over " + ", ".join(f"{c.label} {c.room:.2f}" for c in others))
         if self.skipped:
             parts.append("skipped " + ", ".join(
                 f"{s.account_id}/{s.model or 'default'} ({s.reason})" for s in self.skipped))
@@ -98,35 +108,70 @@ def normalize_prefs(prefs: dict | None, cfg: Config) -> dict[str, list[str]]:
     return out
 
 
+WINDOW_SEC = {"5h": 5 * 3600, "weekly": 7 * 86400}
+MIN_TIME_LEFT_SEC = 1800   # a reset closer than a typical job doesn't help it
+
+
+def window_seconds(name: str) -> float | None:
+    if name in WINDOW_SEC:
+        return WINDOW_SEC[name]
+    if name.endswith("m") and name[:-1].isdigit():   # Codex: "300m" etc.
+        return int(name[:-1]) * 60
+    return None
+
+
+def _fmt_left(sec: float) -> str:
+    return f"{sec / 86400:.1f}d" if sec >= 86400 else f"{sec / 3600:.1f}h"
+
+
+def window_pace(pct: float, resets_at: float | None, length: float | None, now: float,
+                penalty_pts: float) -> float:
+    left = max(0.0, 100.0 - pct - penalty_pts) / 100.0
+    if resets_at and length:
+        time_frac = min(1.0, max(float(resets_at) - now, MIN_TIME_LEFT_SEC) / length)
+    else:
+        time_frac = 1.0   # reset time unknown: assume a full window ahead
+    return left / time_frac
+
+
 def group_load(state: dict, cfg: Config, account: Account, group: str,
                running: dict[str, int], now: float) -> tuple[float | None, bool, str]:
-    """-> (load pct or None if blocked, known?, detail text)."""
+    """-> (room, or None if blocked; known?; detail text)."""
     acct_state = state.get("accounts", {}).get(account.id, {})
     cd = acct_state.get("cooldowns", {}).get(group)
     if cd and cd.get("until", 0) > now:
         mins = int((cd["until"] - now) / 60)
         return None, True, f"cooling down {mins} min: {cd.get('reason', '')[:80]}"
 
-    g = acct_state.get("groups", {}).get(group)
-    penalty = running.get(account.id, 0) * cfg.settings.inflight_penalty_pct
-    if not g or now - g.get("updated_at", 0) > cfg.settings.stale_after_sec:
-        return cfg.settings.unknown_pct + penalty, False, "usage unknown"
+    capacity = account.capacity_for(group)
+    penalty_pts = running.get(account.id, 0) * cfg.settings.inflight_penalty_pct / capacity
+    cap_note = f", {capacity:g}x plan" if capacity != 1 else ""
 
-    worst = 0.0
+    g = acct_state.get("groups", {}).get(group)
+    if not g or now - g.get("updated_at", 0) > cfg.settings.stale_after_sec:
+        pace = max(0.0, 100.0 - cfg.settings.unknown_pct - penalty_pts) / 100.0 / 0.5
+        return capacity * pace, False, "usage unknown" + cap_note
+
+    worst_pct = 0.0
+    paces = []
     bits = []
     for name, w in g.get("windows", {}).items():
         if w.get("disabled"):
             continue
         pct = float(w.get("pct", 0.0))
-        # A window that has already reset no longer counts.
-        if w.get("resets_at") and float(w["resets_at"]) < now:
-            pct = 0.0
-        bits.append(f"{name} {pct:.0f}%")
-        worst = max(worst, pct)
+        resets_at = w.get("resets_at")
+        # A window that has already reset no longer counts; its next reset is unknown.
+        if resets_at and float(resets_at) < now:
+            pct, resets_at = 0.0, None
+        worst_pct = max(worst_pct, pct)
+        paces.append(window_pace(pct, resets_at, window_seconds(name), now, penalty_pts))
+        bits.append(f"{name} {pct:.0f}%" + (f" resets {_fmt_left(float(resets_at) - now)}"
+                                             if resets_at else ""))
     detail = " / ".join(bits) or "no windows"
-    if worst >= cfg.settings.cap_pct:
+    if worst_pct >= cfg.settings.cap_pct:
         return None, True, f"at cap ({detail})"
-    return worst + penalty, True, detail
+    pace = min(paces) if paces else 1.0
+    return capacity * pace, True, detail + cap_note
 
 
 def plan(cfg: Config, state: dict, prefs: dict | None, running: dict[str, int],
@@ -150,16 +195,16 @@ def plan(cfg: Config, state: dict, prefs: dict | None, running: dict[str, int],
             if model and acct.models and model not in acct.models:
                 skipped.append(Skipped(acct.id, model, "model not offered by this account"))
                 continue
-            load, known, detail = group_load(state, cfg, acct, acct.quota_group(model), running, now)
-            if load is None:
+            room, known, detail = group_load(state, cfg, acct, acct.quota_group(model), running, now)
+            if room is None:
                 skipped.append(Skipped(acct.id, model, detail))
                 continue
             cands.append(Candidate(acct, model or None, effort, rank, order[acct.platform],
-                                   load, known, detail))
+                                   room, known, detail))
             break  # best available model for this account found
 
     if strategy == "ordered":
-        cands.sort(key=lambda c: (c.platform_order, c.load_pct, c.rank))
+        cands.sort(key=lambda c: (c.platform_order, -c.room, c.rank))
     else:
-        cands.sort(key=lambda c: (round(c.load_pct, 1), c.rank, c.platform_order))
+        cands.sort(key=lambda c: (-round(c.room, 2), c.rank, c.platform_order))
     return Plan(candidates=cands, skipped=skipped)

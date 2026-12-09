@@ -6,7 +6,7 @@ room left, and returns the answer with a header saying where it ran and why. Sta
 
 ```
 [lb] job=20261207-160422-0986 status=ok platform=claude account=claude-main model=claude-haiku-5-5:low session=88cc31c3-… elapsed=4s
-[lb] why: claude-main/claude-haiku-5-5:low load 15% (5h 15% / weekly 2%); over codex-main/gpt-6-luna:low 24%, antigravity-main/gemini-4-neon-low 39%
+[lb] why: codex-main/gpt-6-luna:low room 6.82 (weekly 24% resets 3.9d, 5x plan); over claude-main/claude-haiku-5-5:low 1.14, antigravity-main/gemini-4-neon-low 1.05
 ---
 done
 ```
@@ -65,10 +65,18 @@ that account's `default_model`.
 
 For each account the balancer takes the first preferred model whose quota is not used up, then:
 
-- **balance** (default): the account with the lowest load wins. Load = the busiest usage window
-  (5-hour or weekly) of that model's quota, plus 5% per job already running there.
-- **ordered**: the first platform listed wins while it has room; load only decides between accounts
+- **balance** (default): the account with the most **room** wins.
+- **ordered**: the first platform listed wins while it has room; room only decides between accounts
   on the same platform.
+
+Room accounts for each account's own reset times and plan size. For every usage window (5-hour,
+weekly) of the model's quota: *share of quota left ÷ share of the window's time left*. 1 means on
+track to use the whole quota by the reset; above 1 means quota would go unused, so a weekly quota
+that resets tomorrow is spent before one that resets in six days. The tightest window decides,
+and the result is multiplied by the account's `capacity`: the plan's size next to a base paid plan
+(Claude Pro, ChatGPT Plus, Google AI Pro = 1; a 5x plan = 5). A table such as
+`capacity = { "Gemini Models" = 2, "*" = 1 }` sets it per quota group. Each job already running on
+an account takes `inflight_penalty_pct ÷ capacity` points off its quota left.
 
 A quota at or above `cap_pct` (95%) is skipped. If a job is rejected for rate limits before doing any
 work, that account is paused until its reset time and the job moves to the next candidate. A job that

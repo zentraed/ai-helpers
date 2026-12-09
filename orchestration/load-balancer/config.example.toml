@@ -9,11 +9,14 @@ default_timeout_sec = 1800
 poll_cache_sec = 120       # re-read usage sources at most this often
 max_depth = 1              # jobs started by the balancer may not start more jobs
 strategy = "balance"       # or "ordered"
+# Choosing weighs each account's quota left against time left before its own
+# reset (quota that resets soon is used first) and its plan size (capacity).
 
 # ---------------------------------------------------------------- Claude Code
 [[accounts]]
 id = "claude-main"
 platform = "claude"
+capacity = 1              # e.g. Claude Pro; Max 5x = 5, Max 20x = 20
 command = "claude"
 default_model = "claude-sonnet-5-5"
 # A second Claude login lives in its own folder:
@@ -31,6 +34,7 @@ review = ["--permission-mode", "plan"]
 [[accounts]]
 id = "codex-main"
 platform = "codex"
+capacity = 5              # e.g. a 5x ChatGPT plan; Plus = 1
 command = "codex"
 default_model = "gpt-6.2-sol"
 probe_model = "gpt-6-luna"
@@ -43,6 +47,7 @@ review = ["-s", "read-only"]
 [[accounts]]
 id = "antigravity-main"
 platform = "antigravity"
+capacity = 1              # e.g. Google AI Pro
 command = "agy"
 default_model = "gemini-4-neon-medium"
 [accounts.mode_args]
