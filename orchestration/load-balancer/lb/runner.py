@@ -9,7 +9,6 @@ Every job gets a folder $LB_HOME/jobs/<job id>/ holding:
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -65,7 +64,7 @@ def new_job_id() -> str:
 def _write_json(path: Path, data: dict) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    st.atomic_replace(tmp, path)
 
 
 def read_json(path: Path) -> dict | None:
@@ -78,6 +77,21 @@ def read_json(path: Path) -> dict | None:
 def _pid_alive(pid: int | None) -> bool:
     if not pid:
         return False
+    if os.name == "nt":
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -146,22 +160,29 @@ def cwd_lock(cwd: Path, job_id: str):
     locks.mkdir(parents=True, exist_ok=True)
     key = hashlib.sha1(str(cwd.resolve()).encode()).hexdigest()[:16]
     path = locks / f"{key}.lock"
-    f = open(path, "a+")
+    holder_path = locks / f"{key}.holder"
+    f = open(path, "a+b")
     try:
+        if os.name == "nt" and path.stat().st_size == 0:
+            f.write(b"\0")
+            f.flush()
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            st._lock_file(f, blocking=False)
         except BlockingIOError:
-            f.seek(0)
-            holder = f.read().strip() or "another job"
-            raise LBError(f"{cwd} is in use by {holder}; edit jobs in one folder run one at a time")
-        f.seek(0)
-        f.truncate()
-        f.write(job_id)
-        f.flush()
+            holder = ""
+            with contextlib.suppress(OSError):
+                holder = holder_path.read_text(encoding="utf-8").strip()
+            if not holder and os.name != "nt":
+                with contextlib.suppress(OSError):
+                    f.seek(0)
+                    holder = f.read().decode("utf-8", errors="replace").strip()
+            raise LBError(f"{cwd} is in use by {holder or 'another job'}; edit jobs in one folder run one at a time")
+        with contextlib.suppress(OSError):
+            holder_path.write_text(job_id, encoding="utf-8")
         yield
     finally:
         with contextlib.suppress(OSError):
-            fcntl.flock(f, fcntl.LOCK_UN)
+            st._unlock_file(f)
         f.close()
 
 
@@ -174,13 +195,35 @@ def _child_env(acct_env: dict[str, str]) -> dict[str, str]:
     return env
 
 
+def _kill_proc_tree(proc: subprocess.Popen) -> None:
+    if os.name == "nt":
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=15)
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=15)
+        return
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
 def _run_cli(argv: list[str], stdin_text: str | None, cwd: Path, env: dict,
              job_dir: Path, timeout: int, tag: str) -> tuple[str, str, int, bool]:
     out_path, err_path = job_dir / f"{tag}.stdout.log", job_dir / f"{tag}.stderr.log"
-    with open(out_path, "w") as out, open(err_path, "w") as err:
+    popen_kw: dict = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    with open(out_path, "w", encoding="utf-8", errors="replace") as out, \
+            open(err_path, "w", encoding="utf-8", errors="replace") as err:
         proc = subprocess.Popen(argv, cwd=cwd, env=env, stdout=out, stderr=err,
                                 stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-                                text=True, start_new_session=True)
+                                text=True, encoding="utf-8", errors="replace", **popen_kw)
         if stdin_text is not None:
             try:
                 proc.stdin.write(stdin_text)
@@ -192,15 +235,9 @@ def _run_cli(argv: list[str], stdin_text: str | None, cwd: Path, env: dict,
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
-    return (out_path.read_text(errors="replace"), err_path.read_text(errors="replace"),
+            _kill_proc_tree(proc)
+    return (out_path.read_text(encoding="utf-8", errors="replace"),
+            err_path.read_text(encoding="utf-8", errors="replace"),
             proc.returncode, timed_out)
 
 
@@ -312,10 +349,13 @@ def submit(req: JobRequest) -> str:
     _write_json(job_dir / "request.json", asdict(req))
     pkg_parent = str(Path(__file__).resolve().parent.parent)
     env = {**os.environ, "PYTHONPATH": pkg_parent + os.pathsep + os.environ.get("PYTHONPATH", "")}
-    with open(job_dir / "worker.log", "w") as log:
+    popen_kw: dict = (
+        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+        if os.name == "nt" else {"start_new_session": True}
+    )
+    with open(job_dir / "worker.log", "w", encoding="utf-8", errors="replace") as log:
         proc = subprocess.Popen([sys.executable, "-m", "lb", "_worker", job_id], env=env,
-                                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                start_new_session=True)
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=log, **popen_kw)
     _write_json(job_dir / "status.json", {"job_id": job_id, "state": "queued", "pid": proc.pid,
                                           "updated_at": time.time()})
     return job_id

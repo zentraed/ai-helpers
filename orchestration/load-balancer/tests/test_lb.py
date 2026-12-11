@@ -230,20 +230,25 @@ class RouterTests(unittest.TestCase):
         self.assertEqual((p.candidates[0].model, p.candidates[0].effort), ("gpt-6.2-sol", "high"))
 
 
-FAKE_AGY_LIMITED = r"""#!/bin/sh
-cat <<'EOF'
-AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"short_error":"quota. Resets in 1h"}
-{"conversation_id":"c","status":"ERROR","response":"","error":"quota reached. Resets in 1h","usage":{"output_tokens":0}}
-EOF
+FAKE_AGY_LIMITED = r"""
+import sys
+print('AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429,"short_error":"quota. Resets in 1h"}')
+print('{"conversation_id":"c","status":"ERROR","response":"","error":"quota reached. Resets in 1h","usage":{"output_tokens":0}}')
 """
 
-FAKE_CLAUDE = r"""#!/bin/sh
-prompt=$(cat)
-printf '%s\n' '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":9999999999}}}}'
-printf '{"type":"result","subtype":"success","is_error":false,"result":"echo: %s cwd=%s","num_turns":1,"session_id":"s9"}\n' "$prompt" "$(pwd)"
+FAKE_CLAUDE = r"""
+import json, os, sys
+prompt = sys.stdin.read()
+print('{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":9999999999}}}}')
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                  "result": f"echo: {prompt} cwd={os.getcwd()}", "num_turns": 1, "session_id": "s9"}))
 """
 
-FAKE_SLOW = "#!/bin/sh\ncat >/dev/null\nsleep 30\n"
+FAKE_SLOW = r"""
+import sys, time
+sys.stdin.read()
+time.sleep(30)
+"""
 
 
 class EndToEndTests(unittest.TestCase):
@@ -260,8 +265,14 @@ class EndToEndTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def fake(self, name, body):
+        py = self.home / f"{name}.py"
+        py.write_text(textwrap.dedent(body), encoding="utf-8")
+        if os.name == "nt":
+            p = self.home / f"{name}.cmd"
+            p.write_text(f'@echo off\n"{sys.executable}" "{py}" %*\n', encoding="utf-8")
+            return str(p)
         p = self.home / name
-        p.write_text(textwrap.dedent(body))
+        p.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body), encoding="utf-8")
         p.chmod(p.stat().st_mode | stat.S_IEXEC)
         return str(p)
 

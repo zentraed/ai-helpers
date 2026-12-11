@@ -93,7 +93,7 @@ def _run_quiet(argv: list[str], env: dict, cwd: Path, stdin_text: str | None = N
                timeout: int = 120) -> subprocess.CompletedProcess:
     full_env = {**os.environ, **env}
     return subprocess.run(argv, cwd=cwd, env=full_env, input=stdin_text, text=True,
-                          capture_output=True, timeout=timeout)
+                          encoding="utf-8", errors="replace", capture_output=True, timeout=timeout)
 
 
 def _probe_dir() -> Path:

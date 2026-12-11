@@ -23,8 +23,11 @@ def lb_home() -> Path:
 
 
 def keychain_get(service: str) -> str | None:
-    """Read a generic password from the login Keychain; None if missing."""
+    """Read a generic password from the macOS login Keychain; None if missing or non-macOS."""
     import subprocess
+    import sys
+    if sys.platform != "darwin":
+        return None
     try:
         out = subprocess.run(["security", "find-generic-password", "-s", service, "-w"],
                              capture_output=True, text=True, timeout=10)

@@ -14,14 +14,25 @@ from . import state as st
 from .config import REPO_DIR, keychain_get, load_config
 
 OK, WARN, BAD = "ok  ", "warn", "FAIL"
-MCP_CMD = str(REPO_DIR / "bin" / "lb-mcp")
+IS_WIN = os.name == "nt"
+LB_BIN = REPO_DIR / "bin" / ("lb.cmd" if IS_WIN else "lb")
+MCP_CMD = str(REPO_DIR / "bin" / ("lb-mcp.cmd" if IS_WIN else "lb-mcp"))
 
 
 def _run(argv: list[str], timeout: int = 60) -> subprocess.CompletedProcess | None:
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(argv, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _platform_configured(cfg, platform: str) -> bool:
+    return bool(cfg and any(a.enabled and a.platform == platform for a in cfg.accounts))
+
+
+def _path_in(needle: str, haystack: str) -> bool:
+    return needle.lower() in haystack.lower() if IS_WIN else needle in haystack
 
 
 class Report:
@@ -51,8 +62,11 @@ def check_config(r: Report):
         return None
     r.add(OK, "config", str(cfg.path))
     for a in cfg.accounts:
+        if not a.enabled:
+            r.add(OK, f"{a.id}: command", "disabled")
+            continue
         exe = a.command if os.path.isabs(a.command) else shutil.which(a.command)
-        if not exe or not os.access(exe, os.X_OK):
+        if not exe or not (os.path.isfile(exe) if IS_WIN else os.access(exe, os.X_OK)):
             r.add(BAD, f"{a.id}: command", f"{a.command} not found",
                   "set an absolute path for `command` in the config")
             continue
@@ -63,18 +77,30 @@ def check_config(r: Report):
 
 def check_path(r: Report):
     found = shutil.which("lb")
-    if found and Path(found).resolve() == (REPO_DIR / "bin" / "lb").resolve():
-        r.add(OK, "lb on PATH", found)
-    elif found:
-        r.add(WARN, "lb on PATH", f"{found} is not this checkout's bin/lb")
+    if found:
+        same = Path(found).resolve() == LB_BIN.resolve()
+        if not same and IS_WIN:
+            try:
+                same = _path_in(str(LB_BIN), Path(found).read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                pass
+        if same:
+            r.add(OK, "lb on PATH", found)
+        else:
+            r.add(WARN, "lb on PATH", f"{found} is not this checkout's {LB_BIN.name}")
     else:
-        r.add(WARN, "lb on PATH", "not found", f'ln -s "{REPO_DIR}/bin/lb" ~/.local/bin/lb')
+        fix = (f'add "{REPO_DIR / "bin"}" to PATH or put a shim in %USERPROFILE%\\.local\\bin\\lb.cmd'
+               if IS_WIN else f'ln -s "{REPO_DIR}/bin/lb" ~/.local/bin/lb')
+        r.add(WARN, "lb on PATH", "not found", fix)
 
 
 def check_claude(r: Report, cfg):
+    if not _platform_configured(cfg, "claude") and not shutil.which("claude"):
+        r.add(OK, "Claude Code", "not installed / not configured (skipped)")
+        return
     got = _run(["claude", "mcp", "get", "lb"], timeout=60)
     text = (got.stdout + got.stderr) if got else ""
-    if got and got.returncode == 0 and MCP_CMD in text:
+    if got and got.returncode == 0 and _path_in(MCP_CMD, text):
         level = OK if "Connected" in text else WARN
         r.add(level, "Claude Code: MCP server lb", "connected" if level == OK else "registered, not connected")
     else:
@@ -83,7 +109,7 @@ def check_claude(r: Report, cfg):
 
     settings = Path.home() / ".claude" / "settings.json"
     try:
-        allow = json.loads(settings.read_text()).get("permissions", {}).get("allow", [])
+        allow = json.loads(settings.read_text(encoding="utf-8")).get("permissions", {}).get("allow", [])
     except (OSError, json.JSONDecodeError):
         allow = []
     if any(x in ("mcp__lb", "mcp__lb__*") for x in allow):
@@ -92,38 +118,47 @@ def check_claude(r: Report, cfg):
         r.add(WARN, "Claude Code: lb tools allowed without prompting", "no",
               'add "mcp__lb" to permissions.allow in ~/.claude/settings.json')
 
-    status = _run(["claude", "auth", "status"], timeout=30)
-    expires = None
-    if status and status.returncode == 0:
-        try:
-            expires = json.loads(status.stdout).get("loginExpiresAt")
-        except json.JSONDecodeError:
-            pass
     for a in (cfg.accounts if cfg else []):
-        if a.platform != "claude":
+        if a.platform != "claude" or not a.enabled:
             continue
         svc = a.env_keychain.get("CLAUDE_CODE_OAUTH_TOKEN")
         if svc and keychain_get(svc):
             r.add(OK, f"{a.id}: long-lived token", f"Keychain item {svc}")
-        elif svc:
+        elif svc and not IS_WIN:
             r.add(BAD, f"{a.id}: long-lived token", f"config names Keychain item {svc}, which is missing",
                   f"claude setup-token, copy the token, then:\nsecurity add-generic-password -U -a lb -s {svc} -w")
-        elif "CLAUDE_CONFIG_DIR" not in a.env and expires:
-            days = (datetime.fromisoformat(expires.replace("Z", "+00:00")).timestamp() - time.time()) / 86400
-            level = WARN if days < 14 else OK
-            r.add(level, f"{a.id}: sign-in", f"expires {expires[:10]} ({days:.1f} days)",
-                  f"claude setup-token, then\nsecurity add-generic-password -U -a lb -s lb-{a.id} -w\n"
-                  f'and set env_keychain = {{ CLAUDE_CODE_OAUTH_TOKEN = "lb-{a.id}" }} for {a.id}')
+        elif "CLAUDE_CONFIG_DIR" not in a.env:
+            acct_status = _run([a.command, "auth", "status"], timeout=30)
+            acct_expires = None
+            acct_method = None
+            if acct_status and acct_status.returncode == 0:
+                try:
+                    info = json.loads(acct_status.stdout)
+                    acct_expires = info.get("loginExpiresAt")
+                    acct_method = info.get("authMethod")
+                except json.JSONDecodeError:
+                    pass
+            if acct_expires:
+                days = (datetime.fromisoformat(acct_expires.replace("Z", "+00:00")).timestamp() - time.time()) / 86400
+                level = WARN if days < 14 else OK
+                r.add(level, f"{a.id}: sign-in", f"expires {acct_expires[:10]} ({days:.1f} days)",
+                      f"claude setup-token, then\nsecurity add-generic-password -U -a lb -s lb-{a.id} -w\n"
+                      f'and set env_keychain = {{ CLAUDE_CODE_OAUTH_TOKEN = "lb-{a.id}" }} for {a.id}')
+            elif acct_method == "oauth_token":
+                r.add(OK, f"{a.id}: long-lived token", "oauth_token")
 
 
-def check_codex(r: Report):
+def check_codex(r: Report, cfg):
+    if not _platform_configured(cfg, "codex") and not shutil.which("codex"):
+        r.add(OK, "Codex", "not installed / not configured (skipped)")
+        return
     path = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "config.toml"
     try:
-        lb = tomllib.loads(path.read_text()).get("mcp_servers", {}).get("lb")
+        lb = tomllib.loads(path.read_text(encoding="utf-8")).get("mcp_servers", {}).get("lb")
     except (OSError, tomllib.TOMLDecodeError) as exc:
         r.add(BAD, "Codex: config", str(exc))
         return
-    if not lb or lb.get("command") != MCP_CMD:
+    if not lb or not _path_in(MCP_CMD, str(lb.get("command") or "")):
         r.add(BAD, "Codex: MCP server lb", "not registered",
               f'codex mcp add --env LB_MCP_WAIT_SEC=540 lb -- "{MCP_CMD}"')
         return
@@ -142,17 +177,20 @@ def check_codex(r: Report):
               f'add default_tools_approval_mode = "approve" under [mcp_servers.lb] in {path}')
 
 
-def check_agy(r: Report):
+def check_agy(r: Report, cfg):
+    if not _platform_configured(cfg, "antigravity") and not shutil.which("agy"):
+        r.add(OK, "Antigravity", "not installed / not configured (skipped)")
+        return
     got = _run(["agy", "mcp", "list"], timeout=60)
     line = next((l for l in (got.stdout.splitlines() if got else []) if l.split()[:1] == ["lb"]), None)
-    if line and "enabled" in line and MCP_CMD in line:
+    if line and "enabled" in line and _path_in(MCP_CMD, line):
         r.add(OK, "Antigravity: MCP server lb", "enabled")
     else:
         r.add(BAD, "Antigravity: MCP server lb", "not registered" if not line else line.strip(),
               f'agy mcp add --env LB_MCP_WAIT_SEC=50 lb "{MCP_CMD}"')
     settings = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
     try:
-        allow = json.loads(settings.read_text()).get("permissions", {}).get("allow", [])
+        allow = json.loads(settings.read_text(encoding="utf-8")).get("permissions", {}).get("allow", [])
     except (OSError, json.JSONDecodeError):
         allow = []
     if "mcp(lb/*)" in allow:
@@ -167,7 +205,8 @@ def check_mcp_server(r: Report):
             '{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n')
     env = {k: v for k, v in os.environ.items() if k != "LB_DEPTH"}
     try:
-        out = subprocess.run([MCP_CMD], input=msgs, capture_output=True, text=True, timeout=30, env=env)
+        out = subprocess.run([MCP_CMD], input=msgs, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=30, env=env)
         tools = [t["name"] for t in json.loads(out.stdout.splitlines()[-1])["result"]["tools"]]
         r.add(OK, "MCP server starts", ", ".join(tools))
     except Exception as exc:  # noqa: BLE001
@@ -179,6 +218,8 @@ def check_usage(r: Report, cfg):
         return
     accounts = st.read_state().get("accounts", {})
     for a in cfg.accounts:
+        if not a.enabled:
+            continue
         groups = accounts.get(a.id, {}).get("groups", {})
         if not groups:
             r.add(WARN, f"{a.id}: usage", "never read", "lb status --probe")
@@ -193,7 +234,7 @@ def main() -> int:
     check_path(r)
     check_mcp_server(r)
     check_claude(r, cfg)
-    check_codex(r)
-    check_agy(r)
+    check_codex(r, cfg)
+    check_agy(r, cfg)
     check_usage(r, cfg)
     return r.print()

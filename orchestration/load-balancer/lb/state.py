@@ -23,13 +23,54 @@ Shape:
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import json
 import os
 import time
 from pathlib import Path
 
 from .config import lb_home
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+def _lock_file(f, blocking: bool = True) -> None:
+    """Acquire an exclusive lock on byte 0 of open file f."""
+    if os.name == "nt":
+        f.seek(0)
+        while True:
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError as exc:
+                if not blocking:
+                    raise BlockingIOError(str(exc)) from exc
+                time.sleep(0.05)
+    else:
+        flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+        fcntl.flock(f, flags)
+
+
+def _unlock_file(f) -> None:
+    if os.name == "nt":
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def atomic_replace(tmp: Path, dst: Path) -> None:
+    """Replace dst with tmp, retrying briefly on Windows sharing violations."""
+    for i in range(10):
+        try:
+            os.replace(tmp, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or i == 9:
+                raise
+            time.sleep(0.05)
 
 
 def _state_path() -> Path:
@@ -42,16 +83,20 @@ def locked_state():
     home = lb_home()
     home.mkdir(parents=True, exist_ok=True)
     lock_path = home / "state.lock"
-    with open(lock_path, "a+") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
+    with open(lock_path, "a+b") as lf:
+        if os.name == "nt" and lock_path.stat().st_size == 0:
+            lf.write(b"\0")
+            lf.flush()
+        _lock_file(lf, blocking=True)
         try:
             state = read_state()
             yield state
             tmp = _state_path().with_suffix(".tmp")
             tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
-            os.replace(tmp, _state_path())
+            atomic_replace(tmp, _state_path())
         finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                _unlock_file(lf)
 
 
 def read_state() -> dict:
