@@ -120,6 +120,44 @@ def running_by_account() -> dict[str, int]:
 
 # --------------------------------------------------------------------------- usage refresh
 
+LIVE_TAIL_BYTES = 256 * 1024
+
+
+def refresh_live_usage(cfg: Config, platforms: list[str] | None = None) -> list[str]:
+    """Record usage that running jobs have already printed (no extra prompt).
+
+    A Claude job prints a rate_limit_event with every API response, but the job
+    itself records usage only when it ends, so a long job would leave its
+    account's usage stale. Read the tail of each running job's newest log.
+    """
+    notes = []
+    accts = {a.id: a for a in cfg.accounts
+             if a.enabled and not (platforms and a.platform not in platforms)}
+    for s in running_jobs():
+        acct = accts.get(s.get("account") or "")
+        adapter = ADAPTERS.get(acct.platform) if acct else None
+        if not adapter or not getattr(adapter, "live_usage", False):
+            continue
+        logs = sorted((jobs_dir() / s["job_id"]).glob(f"*-{acct.id}.stdout.log"),
+                      key=lambda p: p.stat().st_mtime)
+        if not logs:
+            continue
+        log = logs[-1]
+        try:
+            observed = log.stat().st_mtime
+            with open(log, "rb") as f:
+                f.seek(max(0, log.stat().st_size - LIVE_TAIL_BYTES))
+                text = f.read().decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        windows = adapter.live_windows(text)
+        if windows:
+            group = acct.quota_group(s.get("model"))
+            st.record_windows(acct.id, group, windows, "running job", observed)
+            notes.append(f"{acct.id}/{group}: running job {s['job_id']}")
+    return notes
+
+
 def refresh_usage(cfg: Config, platforms: list[str] | None = None, probe: bool | None = None,
                   force: bool = False) -> list[str]:
     """Update state.json from each account's cheapest usage source.
@@ -127,7 +165,7 @@ def refresh_usage(cfg: Config, platforms: list[str] | None = None, probe: bool |
     probe=None means "probe only accounts with probe_when_stale and stale data".
     Returns human-readable notes about what was refreshed.
     """
-    notes = []
+    notes = refresh_live_usage(cfg, platforms)
     now = time.time()
     current = st.read_state().get("accounts", {})
     for acct in cfg.accounts:

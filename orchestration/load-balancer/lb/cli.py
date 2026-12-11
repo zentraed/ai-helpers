@@ -10,7 +10,7 @@ from . import state as st
 from .config import load_config
 from .router import plan
 from .runner import (JobRequest, LBError, execute, format_response, job_result, jobs_dir,
-                     read_json, refresh_usage, run_worker, running_by_account, submit)
+                     read_json, refresh_live_usage, refresh_usage, run_worker, running_by_account, submit)
 
 PREFS_HELP = """Preferences: repeat --pref PLATFORM=MODEL[:EFFORT][,MODEL...] in order of preference,
 or pass --prefs-json '{"claude": ["claude-opus-5-5:high"], "codex": ["gpt-6.2-sol"]}'.
@@ -78,8 +78,11 @@ def _fmt_age(sec: float) -> str:
 def cmd_status(args) -> int:
     cfg = load_config()
     if args.refresh or args.probe:
-        for note in refresh_usage(cfg, probe=True if args.probe else None, force=True):
-            print("refreshed", note, file=sys.stderr)
+        notes = refresh_usage(cfg, probe=True if args.probe else None, force=True)
+    else:
+        notes = refresh_live_usage(cfg)  # cheap: reads running jobs' logs only
+    for note in notes:
+        print("refreshed", note, file=sys.stderr)
     state = st.read_state()
     now = time.time()
     running = running_by_account()

@@ -325,5 +325,72 @@ class EndToEndTests(unittest.TestCase):
             self.assertIn("job-A", str(ctx.exception))
 
 
+def _rate_event(util5, utilw):
+    return json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {
+        "five_hour": {"utilization": util5, "resetsAt": NOW + 3600, "status": "allowed"},
+        "seven_day": {"utilization": utilw, "resetsAt": NOW + 86400, "status": "allowed"}}}})
+
+
+class LiveUsageTests(unittest.TestCase):
+    """Usage printed by a still-running job is recorded without a probe."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["LB_HOME"] = str(Path(self.tmp.name) / "lbhome")
+
+    def tearDown(self):
+        os.environ.pop("LB_HOME", None)
+        self.tmp.cleanup()
+
+    def running_job(self, job_id, account, stdout, pid=None):
+        from lb.runner import jobs_dir
+        d = jobs_dir() / job_id
+        d.mkdir(parents=True)
+        (d / "status.json").write_text(json.dumps(
+            {"job_id": job_id, "state": "running", "pid": pid or os.getpid(),
+             "account": account, "platform": "claude", "model": "claude-opus-5-5"}), encoding="utf-8")
+        (d / f"0-{account}.stdout.log").write_text(stdout, encoding="utf-8")
+        return d
+
+    def test_latest_event_of_running_job_is_recorded(self):
+        from lb.runner import refresh_live_usage
+        cfg = cfg_of(acct("claude-a", "claude"), acct("claude-b", "claude"))
+        st.record_windows("claude-a", "default", windows(1, 1), "probe", time.time() - 3600)
+        # The tail read can start mid-line: a partial first line is skipped.
+        log = '"partial": 1}\n' + _rate_event(0.10, 0.02) + "\n" + _rate_event(0.14, 0.05) + "\n"
+        self.running_job("20260101-000000-aaaa", "claude-a", log)
+        notes = refresh_live_usage(cfg)
+        self.assertEqual(len(notes), 1)
+        g = st.read_state()["accounts"]["claude-a"]["groups"]["default"]
+        self.assertEqual(g["source"], "running job")
+        self.assertEqual(g["windows"]["5h"]["pct"], 14.0)
+        self.assertEqual(g["windows"]["weekly"]["pct"], 5.0)
+        self.assertNotIn("claude-b", st.read_state().get("accounts", {}))
+
+    def test_finished_jobs_are_ignored(self):
+        from lb.runner import refresh_live_usage
+        cfg = cfg_of(acct("claude-a", "claude"))
+        d = self.running_job("20260101-000000-bbbb", "claude-a", _rate_event(0.5, 0.5) + "\n")
+        s = json.loads((d / "status.json").read_text())
+        s["state"] = "done"
+        (d / "status.json").write_text(json.dumps(s))
+        self.assertEqual(refresh_live_usage(cfg), [])
+
+    def test_usage_status_refresh_may_probe_stale_claude(self):
+        from unittest import mock
+
+        from lb import mcp_server
+        seen = {}
+
+        def fake_refresh(cfg, platforms=None, probe=False, force=False):
+            seen["probe"] = probe
+            return []
+        with mock.patch("lb.cli.refresh_usage", fake_refresh), \
+                mock.patch("lb.cli.load_config", lambda: cfg_of(acct("claude-a", "claude"))):
+            mcp_server.call_tool("usage_status", {"refresh": True})
+        # None = "probe accounts with probe_when_stale whose usage is stale"
+        self.assertIsNone(seen["probe"])
+
+
 if __name__ == "__main__":
     unittest.main()

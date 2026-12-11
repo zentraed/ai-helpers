@@ -97,7 +97,9 @@ TOOLS = [
     },
     {
         "name": "usage_status",
-        "description": "Usage per account and quota group, with cooldowns and running jobs.",
+        "description": "Usage per account and quota group, with cooldowns and running jobs. "
+                       "Always reads running jobs' logs; refresh=true also re-reads usage sources "
+                       "and probes Claude accounts whose usage is stale.",
         "inputSchema": {"type": "object", "properties": {"refresh": {"type": "boolean"}}},
     },
     {
@@ -139,7 +141,7 @@ def call_tool(name: str, args: dict) -> tuple[str, bool]:
         res = job_result(args["job_id"], wait_sec=float(args.get("wait_sec", DEFAULT_WAIT)))
         return format_response(res), res.get("ok") is False
     if name == "usage_status":
-        ns = type("A", (), {"refresh": bool(args.get("refresh")), "probe": False})()
+        ns = type("A", (), {"refresh": bool(args.get("refresh")), "probe": None})()
         return _capture(cli.cmd_status, ns), False
     if name == "route_preview":
         prefs = args.get("prefs")

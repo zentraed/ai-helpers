@@ -87,7 +87,7 @@ fails after starting work is not retried elsewhere, so edits are never applied t
 
 | Platform | Source | Cost |
 |---|---|---|
-| Claude Code | `rate_limit_event` in its stream-json output, from every job; when older than 30 min, a one-line Haiku prompt (`probe_when_stale`) | tiny |
+| Claude Code | `rate_limit_event` in its stream-json output, from every job (read from a running job's log on every refresh and every `lb status`, so long jobs keep it current); when older than 30 min, a one-line Haiku prompt (`probe_when_stale`) | tiny |
 | Codex | the `rate_limits` block in its newest session log (`~/.codex/sessions`), including your interactive sessions | free |
 | Antigravity | `agy usage --json`, per quota group (Gemini vs Claude/GPT models) | free |
 
@@ -114,7 +114,7 @@ lb result $J --wait 600   # wait up to 10 min
 lb run --cwd . --account codex-main --resume <session> "Now also …"
 
 lb route --pref claude= --pref codex=   # dry run: what would be chosen
-lb status [--refresh] [--probe]         # usage per account
+lb status [--refresh] [--probe]         # usage per account (always reads running jobs' logs)
 lb jobs                                 # recent jobs
 lb cooldown antigravity-main --group "Gemini Models" --minutes 120   # pause by hand (--clear to undo)
 ```

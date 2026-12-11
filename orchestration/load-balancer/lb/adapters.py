@@ -106,6 +106,7 @@ def _probe_dir() -> Path:
 
 class ClaudeAdapter:
     platform = "claude"
+    live_usage = True  # a running job's log already holds current usage
     RATE_LIMIT_RE = re.compile(r"usage limit|hit your limit|rate.?limit|limit reached", re.I)
 
     def build(self, acct: Account, model: str | None, effort: str | None,
@@ -135,6 +136,14 @@ class ClaudeAdapter:
                                         "resets_at": w.get("resetsAt"),
                                         "disabled": False}
         return out
+
+    def live_windows(self, text: str) -> dict | None:
+        """Latest usage windows in (part of) a running job's stdout."""
+        windows = None
+        for ev in _json_lines(text):
+            if ev.get("type") == "rate_limit_event":
+                windows = self.windows_from_event(ev.get("rate_limit_info") or {}) or windows
+        return windows
 
     def parse(self, acct: Account, model: str | None, stdout: str, stderr: str,
               returncode: int, job_dir: Path) -> Outcome:
