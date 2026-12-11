@@ -2,7 +2,8 @@
 
 Sends a prompt to **Claude Code**, **Codex** or **Antigravity (agy)**, whichever account has the most
 room left, and returns the answer with a header saying where it ran and why. Standard-library Python
-(3.11+), no dependencies. Runs on macOS (it reads secrets from the Keychain).
+(3.11+), no dependencies. Runs on macOS (reading secrets from the Keychain) and Windows (see
+[WINDOWS_SSH.md](WINDOWS_SSH.md) for Windows setup and remote Windows accounts over SSH + NAS).
 
 ```
 [lb] job=20261207-160422-0986 status=ok platform=claude account=claude-main model=claude-haiku-5-5:low session=88cc31c3-… elapsed=4s
@@ -163,4 +164,5 @@ for Codex. Log in once with that variable set. Usage is tracked per account.
 - `lb/router.py`: choosing an account and model
 - `lb/runner.py`: running jobs, failover, locks, background jobs, the header
 - `lb/cli.py`, `lb/mcp_server.py`: the two front ends; `lb/doctor.py`: setup checks
-- `bin/lb`, `bin/lb-mcp`: launchers for the command line and the MCP server
+- `bin/lb`, `bin/lb-mcp` (and `.cmd` on Windows): launchers for the command line and the MCP server
+- `WINDOWS_SSH.md`: native Windows setup and remote Windows CLI accounts over SSH + NAS
