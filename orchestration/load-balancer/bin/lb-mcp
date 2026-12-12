@@ -2,5 +2,11 @@
 # Launch the load balancer's MCP server (stdio). Registered with Claude Code, Codex and agy.
 # Optional: LB_MCP_WAIT_SEC (seconds run_job waits before returning a job id).
 LB_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# MCP clients (Codex, agy) may start this with a bare PATH (/usr/bin:/bin:...); the CLIs it runs
+# need Homebrew tools (codex is a `#!/usr/bin/env node` script). Append the usual folders if missing.
+for d in /opt/homebrew/bin /opt/homebrew/sbin /usr/local/bin "$HOME/.local/bin"; do
+  case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$PATH:$d" ;; esac
+done
+export PATH
 export PYTHONPATH="$LB_DIR${PYTHONPATH:+:$PYTHONPATH}"
 exec "${LB_PYTHON:-/opt/homebrew/bin/python3}" -m lb mcp
