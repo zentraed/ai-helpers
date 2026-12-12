@@ -283,6 +283,9 @@ def _sandbox_as_config(args: list[str]) -> list[str]:
     return out
 
 
+CODEX_LOG_STALE_SEC = 1800
+
+
 class CodexAdapter:
     platform = "codex"
     RATE_LIMIT_RE = re.compile(r"usage limit|rate.?limit|429|quota", re.I)
@@ -359,11 +362,16 @@ class CodexAdapter:
 
     def refresh(self, acct: Account, probe: bool) -> list[tuple[str, dict, str, float]]:
         # Free: read the newest session log, including your interactive sessions.
+        # When probing (a forced refresh or --probe), a log older than the stale
+        # limit is not trusted: an idle ChatGPT account would otherwise keep
+        # showing old numbers, so one tiny prompt reads the live ones.
         for f in _newest_rollouts(acct.config_home() / "sessions"):
             rl = _last_rate_limits(f)
             if rl:
                 windows, _ = codex_windows(rl)
                 if windows:
+                    if probe and time.time() - f.stat().st_mtime > CODEX_LOG_STALE_SEC:
+                        break
                     return [("default", windows, "log", f.stat().st_mtime)]
         if not probe:
             return []

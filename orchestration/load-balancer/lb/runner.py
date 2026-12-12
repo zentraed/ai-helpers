@@ -176,8 +176,10 @@ def refresh_usage(cfg: Config, platforms: list[str] | None = None, probe: bool |
         age = now - newest
         if not force and age < cfg.settings.poll_cache_sec:
             continue
+        # An explicit refresh (force) also probes accounts whose usage is stale,
+        # such as an idle ChatGPT/Codex account whose session logs are old.
         do_probe = probe if probe is not None else (
-            acct.probe_when_stale and age > cfg.settings.stale_after_sec)
+            (acct.probe_when_stale or force) and age > cfg.settings.stale_after_sec)
         try:
             results = ADAPTERS[acct.platform].refresh(acct, probe=bool(do_probe))
         except (OSError, subprocess.SubprocessError) as exc:
