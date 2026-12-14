@@ -91,6 +91,13 @@ class Account:
                 return group
         return self.quota_groups.get("*", "default")
 
+    def uses_group(self, group: str) -> bool:
+        """Whether this account draws on a quota group. Accounts that share one login
+        (antigravity-main, claude-antigravity) each see every group in the usage report."""
+        if not self.quota_groups:
+            return True
+        return group in set(self.quota_groups.values())
+
     def resolved_env(self) -> dict[str, str]:
         env = {k: os.path.expanduser(str(v)) for k, v in self.env.items()}
         for var, service in self.env_keychain.items():
@@ -126,6 +133,14 @@ class Config:
     settings: Settings
     accounts: list[Account]
     path: Path | None = None
+
+    def same_login(self, account: Account, group: str) -> list[Account]:
+        """Accounts that run the same CLI login as `account` and draw on `group`
+        (itself included): a rate limit on one applies to all of them."""
+        def login(a: Account):
+            return (a.platform, a.command, sorted(a.env.items()), sorted(a.env_keychain.items()))
+        return [a for a in self.accounts
+                if a is account or (login(a) == login(account) and a.uses_group(group))]
 
     def account(self, account_id: str) -> Account:
         for a in self.accounts:

@@ -220,7 +220,8 @@ def check_usage(r: Report, cfg):
     for a in cfg.accounts:
         if not a.enabled:
             continue
-        groups = accounts.get(a.id, {}).get("groups", {})
+        groups = {k: v for k, v in accounts.get(a.id, {}).get("groups", {}).items()
+                  if a.uses_group(k)}
         if not groups:
             r.add(WARN, f"{a.id}: usage", "never read", "lb status --probe")
             continue

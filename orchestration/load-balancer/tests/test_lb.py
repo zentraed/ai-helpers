@@ -454,6 +454,32 @@ class LiveUsageTests(unittest.TestCase):
         # None = "probe accounts with probe_when_stale whose usage is stale"
         self.assertIsNone(seen["probe"])
 
+    def test_shared_login_records_only_own_groups(self):
+        from unittest import mock
+
+        from lb import runner
+        cfg = cfg_of(acct("antigravity-main", "antigravity", quota_groups={"*": "Gemini Models"}),
+                     acct("claude-antigravity", "antigravity",
+                          quota_groups={"*": "Claude and GPT models"}))
+        both = [(g, windows(1, 2), "poll", time.time())
+                for g in ("Gemini Models", "Claude and GPT models")]
+        fake = mock.Mock(refresh=lambda a, probe=False: both)
+        with mock.patch.dict(runner.ADAPTERS, {"antigravity": fake}):
+            runner.refresh_usage(cfg, force=True)
+        accts = st.read_state()["accounts"]
+        self.assertEqual(list(accts["antigravity-main"]["groups"]), ["Gemini Models"])
+        self.assertEqual(list(accts["claude-antigravity"]["groups"]), ["Claude and GPT models"])
+
+    def test_same_login_shares_cooldowns_by_group(self):
+        g, c = (acct("antigravity-main", "antigravity", quota_groups={"*": "Gemini Models"}),
+                acct("claude-antigravity", "antigravity", quota_groups={"*": "3p"}))
+        other = acct("agy-2", "antigravity", quota_groups={"*": "3p"}, env={"HOME": "/x"})
+        cfg = cfg_of(g, c, other)
+        self.assertEqual([a.id for a in cfg.same_login(g, "3p")], ["antigravity-main", "claude-antigravity"])
+        self.assertEqual([a.id for a in cfg.same_login(c, "Gemini Models")],
+                         ["antigravity-main", "claude-antigravity"])
+        self.assertEqual([a.id for a in cfg.same_login(other, "3p")], ["agy-2"])
+
 
 if __name__ == "__main__":
     unittest.main()

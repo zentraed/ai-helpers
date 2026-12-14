@@ -87,10 +87,11 @@ def cmd_status(args) -> int:
     now = time.time()
     running = running_by_group(cfg)
     rows = [("account", "group", "windows", "age", "source", "running", "note")]
-    for acct in cfg.accounts:
+    for acct in sorted(cfg.accounts, key=lambda x: x.id):
         a = state.get("accounts", {}).get(acct.id, {})
-        groups = a.get("groups") or {"default": None}
-        for gname, g in groups.items():
+        groups = {k: v for k, v in (a.get("groups") or {}).items() if acct.uses_group(k)}
+        groups = groups or {"default": None}
+        for gname, g in sorted(groups.items()):
             if g:
                 wins = " / ".join(
                     f"{n} {'off' if w.get('disabled') else str(round(w.get('pct', 0))) + '%'}"
@@ -102,6 +103,13 @@ def cmd_status(args) -> int:
             note = ""
             if cd and cd.get("until", 0) > now:
                 note = f"cooldown {_fmt_age(cd['until'] - now)}"
+            elif g:
+                full = [(n, w.get("resets_at")) for n, w in g.get("windows", {}).items()
+                        if not w.get("disabled") and not (w.get("resets_at") and w["resets_at"] < now)
+                        and w.get("pct", 0) >= acct.cap_for(n, cfg.settings.cap_pct)]
+                if full:
+                    n, r = max(full, key=lambda x: x[1] or 0)
+                    note = f"at cap ({n})" + (f", resets {_fmt_age(r - now)}" if r else "")
             if not acct.enabled:
                 note = "disabled"
             rows.append((acct.id, gname, wins, age, source, str(running.get((acct.id, gname), 0)), note))

@@ -191,6 +191,8 @@ def refresh_usage(cfg: Config, platforms: list[str] | None = None, probe: bool |
             notes.append(f"{acct.id}: refresh failed ({exc})")
             continue
         for group, windows, source, observed in results:
+            if not acct.uses_group(group):
+                continue
             st.record_windows(acct.id, group, windows, source, observed)
             notes.append(f"{acct.id}/{group}: {source}")
     return notes
@@ -359,7 +361,8 @@ def execute(req: JobRequest, job_id: str | None = None, cfg: Config | None = Non
                 if outcome.windows:
                     st.record_windows(acct.id, group, outcome.windows, "job")
                 if outcome.rate_limited and outcome.retry_at:
-                    st.set_cooldown(acct.id, group, outcome.retry_at, outcome.error or "rate limited")
+                    for a in cfg.same_login(acct, group):
+                        st.set_cooldown(a.id, group, outcome.retry_at, outcome.error or "rate limited")
                 attempt = {"account": acct.id, "platform": acct.platform, "model": cand.model,
                            "effort": cand.effort, "ok": outcome.ok, "error": outcome.error,
                            "rate_limited": outcome.rate_limited, "returncode": rc,
