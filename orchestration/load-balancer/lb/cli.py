@@ -8,7 +8,7 @@ import time
 
 from . import state as st
 from .config import load_config
-from .router import plan
+from .router import ordered_windows, plan
 from .runner import (JobRequest, LBError, execute, format_response, job_result, jobs_dir,
                      read_json, refresh_live_usage, refresh_usage, run_worker, running_by_group, submit)
 
@@ -94,8 +94,8 @@ def cmd_status(args) -> int:
         for gname, g in sorted(groups.items()):
             if g:
                 wins = " / ".join(
-                    f"{n} {'off' if w.get('disabled') else str(round(w.get('pct', 0))) + '%'}"
-                    for n, w in g.get("windows", {}).items())
+                    f"{n} {'N/A' if not w or w.get('disabled') else str(round(w.get('pct', 0))) + '%'}"
+                    for n, w in ordered_windows(g.get("windows", {})))
                 age, source = _fmt_age(now - g.get("updated_at", 0)), g.get("source", "")
             else:
                 wins, age, source = "unknown", "-", "-"

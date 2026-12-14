@@ -229,6 +229,14 @@ class RouterTests(unittest.TestCase):
         p = plan(self.cfg, state_of(), {"codex": ["gpt-6.2-sol:high"]}, {}, now=NOW)
         self.assertEqual((p.candidates[0].model, p.candidates[0].effort), ("gpt-6.2-sol", "high"))
 
+    def test_windows_listed_5h_then_weekly_with_na(self):
+        s = state_of(**{"codex-main": {"default": {"weekly": {"pct": 36, "resets_at": None}}},
+                        "agy": {"Gemini": {"weekly": {"pct": 45}, "5h": {"pct": 0}}}})
+        p = plan(self.cfg, s, {"codex": [], "antigravity": ["gemini-4-neon-high"]}, {}, now=NOW)
+        details = {c.account.id: c.detail for c in p.candidates}
+        self.assertTrue(details["codex-main"].startswith("5h N/A / weekly 36%"))
+        self.assertTrue(details["agy"].startswith("5h 0% / weekly 45%"))
+
     def test_per_window_caps(self):
         cfg = cfg_of(acct("claude-main", "claude", caps={"5h": 95, "weekly": 95}),
                      acct("claude-z", "claude", caps={"5h": 80}), cap_pct=99)

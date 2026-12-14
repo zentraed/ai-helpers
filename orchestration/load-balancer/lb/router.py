@@ -112,6 +112,16 @@ WINDOW_SEC = {"5h": 5 * 3600, "weekly": 7 * 86400}
 MIN_TIME_LEFT_SEC = 1800   # a reset closer than a typical job doesn't help it
 
 
+MAIN_WINDOWS = ("5h", "weekly")
+
+
+def ordered_windows(windows: dict) -> list[tuple[str, dict | None]]:
+    """5h, then weekly, then any other window; None for a main window the platform
+    does not report (e.g. Codex while its plan has no 5h limit)."""
+    out = [(n, windows.get(n)) for n in MAIN_WINDOWS]
+    return out + [(n, w) for n, w in sorted(windows.items()) if n not in MAIN_WINDOWS]
+
+
 def window_seconds(name: str) -> float | None:
     if name in WINDOW_SEC:
         return WINDOW_SEC[name]
@@ -155,8 +165,9 @@ def group_load(state: dict, cfg: Config, account: Account, group: str,
     capped = []
     paces = []
     bits = []
-    for name, w in g.get("windows", {}).items():
-        if w.get("disabled"):
+    for name, w in ordered_windows(g.get("windows", {})):
+        if not w or w.get("disabled"):
+            bits.append(f"{name} N/A")
             continue
         pct = float(w.get("pct", 0.0))
         resets_at = w.get("resets_at")
@@ -168,7 +179,7 @@ def group_load(state: dict, cfg: Config, account: Account, group: str,
         paces.append(window_pace(pct, resets_at, window_seconds(name), now, penalty_pts))
         bits.append(f"{name} {pct:.0f}%" + (f" resets {_fmt_left(float(resets_at) - now)}"
                                              if resets_at else ""))
-    detail = " / ".join(bits) or "no windows"
+    detail = " / ".join(bits)
     if capped:
         return None, True, f"at cap ({detail})"
     pace = min(paces) if paces else 1.0
