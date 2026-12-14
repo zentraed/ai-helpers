@@ -192,7 +192,7 @@ class RouterTests(unittest.TestCase):
     def test_running_jobs_add_penalty(self):
         s = state_of(**{"claude-main": {"default": windows(10, 10)},
                         "codex-main": {"default": windows(12, 12)}})
-        p = plan(self.cfg, s, {"claude": [], "codex": []}, {"claude-main": 1}, now=NOW)
+        p = plan(self.cfg, s, {"claude": [], "codex": []}, {("claude-main", "default"): 1}, now=NOW)
         self.assertEqual(p.candidates[0].account.id, "codex-main")
 
     def test_sooner_weekly_reset_wins_at_equal_usage(self):
@@ -375,6 +375,38 @@ class LiveUsageTests(unittest.TestCase):
         s["state"] = "done"
         (d / "status.json").write_text(json.dumps(s))
         self.assertEqual(refresh_live_usage(cfg), [])
+
+    def test_running_jobs_count_per_quota_group(self):
+        from lb.runner import running_by_group
+        agy = acct("agy-a", "antigravity",
+                   quota_groups={"gemini": "Gemini Models", "*": "Claude and GPT models"})
+        cfg = cfg_of(agy, acct("claude-a", "claude"))
+        for job_id, account, model in [("20260101-000000-cccc", "agy-a", "gemini-4-neon-high"),
+                                       ("20260101-000000-dddd", "agy-a", "gemini-4-neon-medium"),
+                                       ("20260101-000000-eeee", "agy-a", "claude-opus-5-5-high"),
+                                       ("20260101-000000-ffff", "claude-a", "claude-opus-5-5")]:
+            d = self.running_job(job_id, account, "")
+            s = json.loads((d / "status.json").read_text())
+            s["model"] = model
+            (d / "status.json").write_text(json.dumps(s))
+        self.assertEqual(running_by_group(cfg), {("agy-a", "Gemini Models"): 2,
+                                                 ("agy-a", "Claude and GPT models"): 1,
+                                                 ("claude-a", "default"): 1})
+
+    def test_running_penalty_applies_to_own_group_only(self):
+        agy = acct("agy-a", "antigravity",
+                   quota_groups={"gemini": "Gemini Models", "*": "Claude and GPT models"})
+        cfg = cfg_of(agy)
+        s = {"accounts": {"agy-a": {"groups": {
+            "Gemini Models": {"windows": windows(10, 10), "updated_at": NOW},
+            "Claude and GPT models": {"windows": windows(10, 10), "updated_at": NOW}}}}}
+        idle = plan(cfg, s, {"antigravity": ["gemini-4-neon-high"]}, {}, now=NOW).candidates[0].room
+        other = plan(cfg, s, {"antigravity": ["gemini-4-neon-high"]},
+                     {("agy-a", "Claude and GPT models"): 1}, now=NOW).candidates[0].room
+        same = plan(cfg, s, {"antigravity": ["gemini-4-neon-high"]},
+                    {("agy-a", "Gemini Models"): 1}, now=NOW).candidates[0].room
+        self.assertEqual(idle, other)
+        self.assertLess(same, idle)
 
     def test_usage_status_refresh_may_probe_stale_claude(self):
         from unittest import mock

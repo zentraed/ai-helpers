@@ -10,7 +10,7 @@ from . import state as st
 from .config import load_config
 from .router import plan
 from .runner import (JobRequest, LBError, execute, format_response, job_result, jobs_dir,
-                     read_json, refresh_live_usage, refresh_usage, run_worker, running_by_account, submit)
+                     read_json, refresh_live_usage, refresh_usage, run_worker, running_by_group, submit)
 
 PREFS_HELP = """Preferences: repeat --pref PLATFORM=MODEL[:EFFORT][,MODEL...] in order of preference,
 or pass --prefs-json '{"claude": ["claude-opus-5-5:high"], "codex": ["gpt-6.2-sol"]}'.
@@ -85,7 +85,7 @@ def cmd_status(args) -> int:
         print("refreshed", note, file=sys.stderr)
     state = st.read_state()
     now = time.time()
-    running = running_by_account()
+    running = running_by_group(cfg)
     rows = [("account", "group", "windows", "age", "source", "running", "note")]
     for acct in cfg.accounts:
         a = state.get("accounts", {}).get(acct.id, {})
@@ -104,7 +104,7 @@ def cmd_status(args) -> int:
                 note = f"cooldown {_fmt_age(cd['until'] - now)}"
             if not acct.enabled:
                 note = "disabled"
-            rows.append((acct.id, gname, wins, age, source, str(running.get(acct.id, 0)), note))
+            rows.append((acct.id, gname, wins, age, source, str(running.get((acct.id, gname), 0)), note))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     for r in rows:
         print("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
@@ -116,7 +116,7 @@ def cmd_route(args) -> int:
     cfg = load_config()
     prefs = parse_prefs(args.pref, args.prefs_json)
     refresh_usage(cfg, list(prefs) if prefs else None)
-    p = plan(cfg, st.read_state(), prefs, running_by_account(), args.strategy)
+    p = plan(cfg, st.read_state(), prefs, running_by_group(cfg), args.strategy)
     if not p.candidates:
         print("NONE")
     for i, c in enumerate(p.candidates):

@@ -135,7 +135,7 @@ def window_pace(pct: float, resets_at: float | None, length: float | None, now: 
 
 
 def group_load(state: dict, cfg: Config, account: Account, group: str,
-               running: dict[str, int], now: float) -> tuple[float | None, bool, str]:
+               running: dict[tuple[str, str], int], now: float) -> tuple[float | None, bool, str]:
     """-> (room, or None if blocked; known?; detail text)."""
     acct_state = state.get("accounts", {}).get(account.id, {})
     cd = acct_state.get("cooldowns", {}).get(group)
@@ -144,7 +144,7 @@ def group_load(state: dict, cfg: Config, account: Account, group: str,
         return None, True, f"cooling down {mins} min: {cd.get('reason', '')[:80]}"
 
     capacity = account.capacity_for(group)
-    penalty_pts = running.get(account.id, 0) * cfg.settings.inflight_penalty_pct / capacity
+    penalty_pts = running.get((account.id, group), 0) * cfg.settings.inflight_penalty_pct / capacity
     cap_note = f", {capacity:g}x plan" if capacity != 1 else ""
 
     g = acct_state.get("groups", {}).get(group)
@@ -174,7 +174,7 @@ def group_load(state: dict, cfg: Config, account: Account, group: str,
     return capacity * pace, True, detail + cap_note
 
 
-def plan(cfg: Config, state: dict, prefs: dict | None, running: dict[str, int],
+def plan(cfg: Config, state: dict, prefs: dict | None, running: dict[tuple[str, str], int],
          strategy: str | None = None, now: float | None = None,
          only_accounts: list[str] | None = None) -> Plan:
     now = now or time.time()

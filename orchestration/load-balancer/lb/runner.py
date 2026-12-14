@@ -110,11 +110,16 @@ def running_jobs() -> list[dict]:
     return out
 
 
-def running_by_account() -> dict[str, int]:
-    counts: dict[str, int] = {}
+def running_by_group(cfg: Config) -> dict[tuple[str, str], int]:
+    """Running jobs per (account id, quota group). The group comes from the job's model, so a
+    Gemini job on an Antigravity account does not count against its Claude or GPT group."""
+    accounts = {a.id: a for a in cfg.accounts}
+    counts: dict[tuple[str, str], int] = {}
     for s in running_jobs():
-        if s.get("account"):
-            counts[s["account"]] = counts.get(s["account"], 0) + 1
+        acct = accounts.get(s.get("account") or "")
+        if acct:
+            key = (acct.id, acct.quota_group(s.get("model")))
+            counts[key] = counts.get(key, 0) + 1
     return counts
 
 
@@ -292,7 +297,7 @@ def _choose(cfg: Config, req: JobRequest) -> tuple[list[Candidate], str]:
         # Pinned: keep only that account's platform preferences.
         acct = cfg.account(req.account)
         prefs = {acct.platform: (req.prefs or {}).get(acct.platform, [])}
-    p = plan(cfg, st.read_state(), prefs, running_by_account(), req.strategy,
+    p = plan(cfg, st.read_state(), prefs, running_by_group(cfg), req.strategy,
              only_accounts=[req.account] if req.account else None)
     if not p.candidates:
         why = "; ".join(f"{s.account_id}/{s.model or 'default'}: {s.reason}" for s in p.skipped)
