@@ -229,6 +229,37 @@ class RouterTests(unittest.TestCase):
         p = plan(self.cfg, state_of(), {"codex": ["gpt-6.2-sol:high"]}, {}, now=NOW)
         self.assertEqual((p.candidates[0].model, p.candidates[0].effort), ("gpt-6.2-sol", "high"))
 
+    def test_per_window_caps(self):
+        cfg = cfg_of(acct("claude-main", "claude", caps={"5h": 95, "weekly": 95}),
+                     acct("claude-z", "claude", caps={"5h": 80}), cap_pct=99)
+        s = state_of(**{"claude-main": {"default": windows(10, 95)},
+                        "claude-z": {"default": windows(85, 10)}})
+        p = plan(cfg, s, {"claude": []}, {}, now=NOW)
+        self.assertEqual(p.candidates, [])
+        self.assertEqual({k.account_id for k in p.skipped}, {"claude-main", "claude-z"})
+        s = state_of(**{"claude-main": {"default": windows(10, 94)},
+                        "claude-z": {"default": windows(79, 98)}})   # weekly falls back to cap_pct 99
+        p = plan(cfg, s, {"claude": []}, {}, now=NOW)
+        self.assertEqual(len(p.candidates), 2)
+
+    def test_explicit_only_account_needs_pin(self):
+        cfg = cfg_of(
+            acct("antigravity-main", "antigravity", models=["gemini-*"], quota_groups={"*": "Gemini"}),
+            acct("claude-antigravity", "antigravity", models=["claude-*", "gpt-*"],
+                 explicit_only=True, default_model="claude-sonnet-5-5-high",
+                 quota_groups={"*": "3p"}))
+        p = plan(cfg, state_of(), {"antigravity": ["claude-opus-5-5-high", "gemini-4-neon-high"]},
+                 {}, now=NOW)
+        self.assertEqual([c.label for c in p.candidates], ["antigravity-main/gemini-4-neon-high"])
+        p = plan(cfg, state_of(), None, {}, now=NOW)
+        self.assertEqual([c.account.id for c in p.candidates], ["antigravity-main"])
+        p = plan(cfg, state_of(), {"antigravity": []}, {}, now=NOW,
+                 only_accounts=["claude-antigravity"])
+        self.assertEqual([c.label for c in p.candidates], ["claude-antigravity/claude-sonnet-5-5-high"])
+        p = plan(cfg, state_of(), {"antigravity": ["gemini-4-neon-high"]}, {}, now=NOW,
+                 only_accounts=["claude-antigravity"])
+        self.assertEqual(p.candidates, [])
+
 
 FAKE_AGY_LIMITED = r"""
 import sys

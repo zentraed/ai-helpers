@@ -62,6 +62,20 @@ class Account:
     probe_model: str | None = None
     probe_when_stale: bool = False
     enabled: bool = True
+    # Used only when a job names this account (--account / account=); never
+    # chosen by balancing, even when its platform is in the preferences.
+    explicit_only: bool = False
+    # Per-window usage caps in % ("5h", "weekly"; "*" = any other window).
+    # A window missing here uses settings.cap_pct.
+    caps: dict[str, float] = field(default_factory=dict)
+
+    def cap_for(self, window: str, default: float) -> float:
+        return float(self.caps.get(window, self.caps.get("*", default)))
+
+    def offers(self, model: str) -> bool:
+        """Whether `models` allows this model; entries may use shell wildcards (gemini-*)."""
+        from fnmatch import fnmatchcase
+        return not self.models or any(fnmatchcase(model, pat) for pat in self.models)
 
     def capacity_for(self, group: str) -> float:
         if isinstance(self.capacity, dict):

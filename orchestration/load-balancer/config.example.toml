@@ -26,6 +26,7 @@ default_model = "claude-sonnet-5-5"
 # env_keychain = { CLAUDE_CODE_OAUTH_TOKEN = "lb-claude-main" }
 probe_model = "haiku"
 probe_when_stale = true    # Claude has no usage command: a tiny prompt reveals it
+caps = { "5h" = 95, "weekly" = 95 }   # skip at 95% of the 5-hour or weekly limit
 [accounts.mode_args]
 edit = ["--permission-mode", "auto"]
 review = ["--permission-mode", "plan"]
@@ -44,17 +45,32 @@ edit = ["-s", "workspace-write"]
 review = ["-s", "read-only"]
 
 # ---------------------------------------------------------------- Antigravity
+# One agy login, two accounts: Antigravity meters Gemini and third-party
+# (Claude/GPT) models in separate quota groups.
 [[accounts]]
 id = "antigravity-main"
 platform = "antigravity"
 capacity = 1              # e.g. Google AI Pro
 command = "agy"
 default_model = "gemini-4-neon-medium"
+models = ["gemini-*"]     # Gemini only; Claude/GPT through agy is claude-antigravity
 [accounts.mode_args]
 # Headless agy stops after a few tool calls without this and still exits 0.
 edit = ["--dangerously-skip-permissions"]
 review = ["--mode", "plan"]
-# Antigravity meters Gemini and third-party (Claude/GPT) models separately.
 [accounts.quota_groups]
-"gemini" = "Gemini Models"
+"*" = "Gemini Models"
+
+[[accounts]]
+id = "claude-antigravity"
+platform = "antigravity"
+capacity = 1
+command = "agy"
+default_model = "claude-sonnet-5-5-high"
+models = ["claude-*", "gpt-*"]
+explicit_only = true      # only when a job names it: --account claude-antigravity
+[accounts.mode_args]
+edit = ["--dangerously-skip-permissions"]
+review = ["--mode", "plan"]
+[accounts.quota_groups]
 "*" = "Claude and GPT models"

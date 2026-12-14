@@ -79,7 +79,11 @@ and the result is multiplied by the account's `capacity`: the plan's size next t
 `capacity = { "Gemini Models" = 2, "*" = 1 }` sets it per quota group. Each job already running on
 an account takes `inflight_penalty_pct ÷ capacity` points off its quota left.
 
-A quota at or above `cap_pct` (95%) is skipped. If a job is rejected for rate limits before doing any
+A quota at or above `cap_pct` (95%) is skipped; an account's `caps` table sets the cap per window
+(`caps = { "5h" = 95, "weekly" = 95 }`, `"*"` for other windows). An account with `explicit_only = true`
+is never chosen by balancing, only when a job names it (`--account`/`account=`): `claude-antigravity`
+(Claude/GPT models through agy) works this way, and `antigravity-main` (`models = ["gemini-*"]`) runs
+Gemini only. `models` entries may use shell wildcards. If a job is rejected for rate limits before doing any
 work, that account is paused until its reset time and the job moves to the next candidate. A job that
 fails after starting work is not retried elsewhere, so edits are never applied twice.
 

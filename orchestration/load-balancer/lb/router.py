@@ -152,7 +152,7 @@ def group_load(state: dict, cfg: Config, account: Account, group: str,
         pace = max(0.0, 100.0 - cfg.settings.unknown_pct - penalty_pts) / 100.0 / 0.5
         return capacity * pace, False, "usage unknown" + cap_note
 
-    worst_pct = 0.0
+    capped = []
     paces = []
     bits = []
     for name, w in g.get("windows", {}).items():
@@ -163,12 +163,13 @@ def group_load(state: dict, cfg: Config, account: Account, group: str,
         # A window that has already reset no longer counts; its next reset is unknown.
         if resets_at and float(resets_at) < now:
             pct, resets_at = 0.0, None
-        worst_pct = max(worst_pct, pct)
+        if pct >= account.cap_for(name, cfg.settings.cap_pct):
+            capped.append(name)
         paces.append(window_pace(pct, resets_at, window_seconds(name), now, penalty_pts))
         bits.append(f"{name} {pct:.0f}%" + (f" resets {_fmt_left(float(resets_at) - now)}"
                                              if resets_at else ""))
     detail = " / ".join(bits) or "no windows"
-    if worst_pct >= cfg.settings.cap_pct:
+    if capped:
         return None, True, f"at cap ({detail})"
     pace = min(paces) if paces else 1.0
     return capacity * pace, True, detail + cap_note
@@ -189,10 +190,12 @@ def plan(cfg: Config, state: dict, prefs: dict | None, running: dict[tuple[str, 
             continue
         if only_accounts and acct.id not in only_accounts:
             continue
+        if acct.explicit_only and not (only_accounts and acct.id in only_accounts):
+            continue
         wanted = prefs_n[acct.platform] or [acct.default_model or ""]
         for rank, spec in enumerate(wanted):
             model, effort = split_model(spec) if spec else (None, None)
-            if model and acct.models and model not in acct.models:
+            if model and not acct.offers(model):
                 skipped.append(Skipped(acct.id, model, "model not offered by this account"))
                 continue
             room, known, detail = group_load(state, cfg, acct, acct.quota_group(model), running, now)
