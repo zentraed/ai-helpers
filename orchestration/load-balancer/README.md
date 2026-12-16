@@ -130,9 +130,29 @@ after it), `--allowed-tools` and `--max-budget-usd` (Claude only), `--account ID
 ### MCP tools
 
 `run_job(prompt, cwd, prefs, mode, strategy, timeout_sec, allowed_tools, max_budget_usd, account,
-resume_session, wait_sec)` waits up to `wait_sec` (default 540 s). If the job is still running then,
-the reply has `status=running` and the job id, so the caller uses `job_result(job_id, wait_sec)`.
-The job keeps running either way. Also `usage_status` and `route_preview`.
+resume_session, wait_sec)` waits up to `wait_sec` (default 540 s). Use `wait_sec=0` to return
+immediately. A queued or running job continues in its own process. Retrieve its full
+result with `job_result(job_id, wait_sec)`. Also available: `usage_status` and `route_preview`.
+
+### Wake the caller on completion
+
+Restart the MCP connection after updating lb. With the local server registered as
+`lb`, start Claude Code with `claude --dangerously-load-development-channels server:lb`
+and verify the startup banner lists the channel. This flag trusts the local lb server
+to inject events into the session. See the [Claude Code channel reference](https://code.claude.com/docs/en/channels-reference).
+
+When `run_job` returns a pending job, that Claude Code connection receives one
+`notifications/claude/channel` event on success or failure. The event carries only
+the job ID and status. Fetch the answer with `job_result`. Synchronous results do
+not trigger a second message. Events are live only. After a disconnect, use the
+saved job IDs to recover results.
+
+Without an enabled channel (including Codex and Antigravity), call
+`job_wait(job_ids=[...], wait_sec=...)` to wait for any listed job. The call returns
+its full result, including failures. Remove that ID and repeat for outstanding jobs.
+A timeout returns `status=running` without consuming a result. Keep the wait below
+the host's tool timeout. This resumes an outstanding call only. It cannot start a
+new turn in an idle host.
 
 ## Modes and permissions
 

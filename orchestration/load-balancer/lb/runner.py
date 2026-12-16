@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import time
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -406,6 +407,8 @@ def submit(req: JobRequest) -> str:
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, **popen_kw)
     _write_json(job_dir / "status.json", {"job_id": job_id, "state": "queued", "pid": proc.pid,
                                           "updated_at": time.time()})
+    # Reap even crashed workers so pid checks cannot wait forever on a zombie.
+    threading.Thread(target=proc.wait, daemon=True).start()
     return job_id
 
 
@@ -427,6 +430,10 @@ def job_result(job_id: str, wait_sec: float = 0) -> dict:
             return res
         s = read_json(job_dir / "status.json") or {}
         if not _pid_alive(s.get("pid")):
+            # Worker may have atomically published its result just before exiting.
+            res = read_json(job_dir / "result.json")
+            if res is not None:
+                return res
             return {"job_id": job_id, "ok": False, "state": "lost",
                     "error": "the job's process exited without writing a result; see worker.log"}
         if time.time() >= deadline:

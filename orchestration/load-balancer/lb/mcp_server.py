@@ -4,6 +4,7 @@ Tools:
   run_job       start a job and wait up to wait_sec for it; if it is still
                 running, return its job id so the caller can use job_result
   job_result    check on (or wait for) a job
+  job_wait      wait for the first finished job among several ids
   usage_status  usage per account
   route_preview which account a job with these preferences would go to
 
@@ -17,6 +18,7 @@ import json
 import os
 import sys
 import threading
+import time
 import traceback
 from contextlib import redirect_stdout
 
@@ -34,7 +36,10 @@ INSTRUCTIONS = (
     "prompt to another agent: give cwd, mode (edit or review) and prefs (platform -> models in "
     "order of preference). The reply starts with '[lb]' header lines (job id, platform, account, "
     "model, session, and why that account was chosen), then '---', then the agent's answer. "
-    "If status=running, call job_result with the job id. For a follow-up in the same "
+    "Use wait_sec=0 to submit asynchronously. For queued or running jobs, an enabled lb Claude "
+    "channel sends one completion event. On that event fetch job_result(job_id). Without a channel, "
+    "use job_wait(job_ids) to resume on the first completion, repeating on timeout. "
+    "For a follow-up in the same "
     "conversation, pass account and resume_session from the header.")
 
 
@@ -62,8 +67,8 @@ TOOLS = [
             "Run a prompt with Claude Code, Codex or Antigravity on whichever of the user's accounts has "
             "the most room. The reply starts with '[lb]' header lines naming the job id, platform, "
             "account, model and session, and why it was chosen, then '---', then the agent's "
-            "response. If the job is still running after wait_sec the reply has status=running: "
-            "call job_result with the job id later."),
+            "response. If the job is still running after wait_sec (0 for async), "
+            "use job_wait unless lb channel delivery is enabled."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -96,6 +101,14 @@ TOOLS = [
                         "required": ["job_id"]},
     },
     {
+        "name": "job_wait",
+        "description": "Return the first finished job's full result (including failures). "
+                       "On timeout retry with the same ids. Remove finished ids before waiting again.",
+        "inputSchema": {"type": "object", "required": ["job_ids"], "properties": {
+            "job_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+            "wait_sec": {"type": "number", "minimum": 0}}},
+    },
+    {
         "name": "usage_status",
         "description": "Usage per account and quota group, with cooldowns and running jobs. "
                        "Always reads running jobs' logs; refresh=true also re-reads usage sources "
@@ -112,22 +125,59 @@ TOOLS = [
 ]
 
 _write_lock = threading.Lock()
+_capture_lock = threading.Lock()
+# redirect_stdout changes sys.stdout process-wide, including in notification threads.
+_wire = sys.stdout
+_channel = False
+
+
+def _notify_completion(job_id: str) -> None:
+    """Watch only jobs submitted on this stdio connection. Never inject worker text."""
+    try:
+        while True:
+            res = job_result(job_id, wait_sec=60)
+            if res.get("ok") is not None:
+                status = "ok" if res["ok"] else "error"
+                break
+    except LBError:
+        status = "unavailable"
+    try:
+        _send({"jsonrpc": "2.0", "method": "notifications/claude/channel",
+               "params": {"content": f"lb job {job_id} finished ({status}). Fetch job_result for this id.",
+                          "meta": {"job_id": job_id, "status": status}}})
+    except BrokenPipeError:
+        pass  # caller disconnected, result remains on disk
+
+
+def _wait_any(ids: list[str], wait: float) -> tuple[str, bool]:
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i for i in ids):
+        raise LBError("job_ids must be a nonempty list of job ids")
+    deadline = time.monotonic() + wait
+    while True:
+        for job_id in ids:
+            res = job_result(job_id)
+            if res.get("ok") is not None:
+                return format_response(res), not res["ok"]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "[lb] status=running wait timed out. Repeat job_wait with the same ids.\n", False
+        time.sleep(min(0.5, remaining))
 
 
 def _send(msg: dict) -> None:
     with _write_lock:
-        sys.stdout.write(json.dumps(msg) + "\n")
-        sys.stdout.flush()
+        _wire.write(json.dumps(msg) + "\n")
+        _wire.flush()
 
 
 def _capture(fn, *args) -> str:
     buf = io.StringIO()
-    with redirect_stdout(buf):
+    with _capture_lock, redirect_stdout(buf):
         fn(*args)
     return buf.getvalue()
 
 
-def call_tool(name: str, args: dict) -> tuple[str, bool]:
+def call_tool(name: str, args: dict, *, pending: list[str] | None = None) -> tuple[str, bool]:
     """-> (text, is_error)"""
     from . import cli  # late import keeps startup fast
 
@@ -135,8 +185,13 @@ def call_tool(name: str, args: dict) -> tuple[str, bool]:
         wait = float(args.pop("wait_sec", DEFAULT_WAIT))
         fields = JobRequest.__dataclass_fields__
         req = JobRequest(**{k: v for k, v in args.items() if k in fields})
-        res = job_result(submit(req), wait_sec=wait)
+        job_id = submit(req)
+        res = job_result(job_id, wait_sec=wait)
+        if res.get("ok") is None and pending is not None:
+            pending.append(job_id)
         return format_response(res), res.get("ok") is False
+    if name == "job_wait":
+        return _wait_any(args["job_ids"], float(args.get("wait_sec", DEFAULT_WAIT)))
     if name == "job_result":
         res = job_result(args["job_id"], wait_sec=float(args.get("wait_sec", DEFAULT_WAIT)))
         return format_response(res), res.get("ok") is False
@@ -152,13 +207,20 @@ def call_tool(name: str, args: dict) -> tuple[str, bool]:
 
 
 def _handle(msg: dict) -> None:
+    global _channel
+    pending = []
     mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
     if mid is None:
         return  # notification
     try:
         if method == "initialize":
+            caps = {"tools": {}}
+            client = (params.get("clientInfo") or {}).get("name", "").lower()
+            _channel = not _nested() and client in {"claude-code", "claude code", "claude-cli"}
+            if _channel:
+                caps["experimental"] = {"claude/channel": {}}
             result = {"protocolVersion": params.get("protocolVersion", PROTOCOL_VERSION),
-                      "capabilities": {"tools": {}},
+                      "capabilities": caps,
                       "serverInfo": {"name": "load-balancer", "version": __version__},
                       "instructions": "" if _nested() else INSTRUCTIONS}
         elif method == "ping":
@@ -167,7 +229,8 @@ def _handle(msg: dict) -> None:
             result = {"tools": [] if _nested() else TOOLS}
         elif method == "tools/call":
             try:
-                text, is_error = call_tool(params.get("name"), dict(params.get("arguments") or {}))
+                text, is_error = call_tool(params.get("name"), dict(params.get("arguments") or {}),
+                                           pending=pending if _channel else None)
             except (LBError, KeyError, TypeError, ValueError, FileNotFoundError) as exc:
                 text, is_error = f"[lb] status=error\n[lb] error: {exc}\n---\n", True
             result = {"content": [{"type": "text", "text": text}], "isError": is_error}
@@ -176,6 +239,9 @@ def _handle(msg: dict) -> None:
                    "error": {"code": -32601, "message": f"method not found: {method}"}})
             return
         _send({"jsonrpc": "2.0", "id": mid, "result": result})
+        # Flush the tool response before even a very fast completion can be sent.
+        for job_id in pending:
+            threading.Thread(target=_notify_completion, args=(job_id,), daemon=True).start()
     except Exception as exc:  # never kill the server
         traceback.print_exc(file=sys.stderr)
         _send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(exc)}})
