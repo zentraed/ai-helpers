@@ -14,7 +14,7 @@ from lb import mcp_server as server
 
 
 class WakeTests(unittest.TestCase):
-    def start(self, client):
+    def start(self, client, entrypoint="cli"):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -34,7 +34,7 @@ class WakeTests(unittest.TestCase):
         self.proc = subprocess.Popen([sys.executable, "-m", "lb", "mcp"], text=True,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      env=dict(os.environ, LB_HOME=str(root), LB_CONFIG=str(config),
-                                              LB_DEPTH="0"))
+                                              LB_DEPTH="0", CLAUDE_CODE_ENTRYPOINT=entrypoint))
         self.addCleanup(self.close)
         self.messages = Queue()
 
@@ -74,6 +74,14 @@ class WakeTests(unittest.TestCase):
             self.assertEqual(result["isError"], expected == "error")
         self.assertIn("private answer", self.run_fake(8))
         self.rpc("ping", {})  # no duplicate event for a synchronous result
+
+    def test_vscode_panel(self):
+        # The VS Code panel runs Claude Code headless, which drops channel events.
+        self.assertNotIn("experimental", self.start("claude-code", entrypoint="claude-vscode"))
+        job = self.run_fake(0).split("job=")[1].split()[0]
+        result = self.rpc("tools/call", {"name": "job_wait", "arguments": {"job_ids": [job]}})
+        self.assertIn("private answer", result["content"][0]["text"])
+        self.rpc("ping", {})  # no channel event
 
     def test_other_client(self):
         self.assertNotIn("experimental", self.start("codex"))

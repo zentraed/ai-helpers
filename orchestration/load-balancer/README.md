@@ -141,6 +141,12 @@ Restart the MCP connection after updating lb. With the local server registered a
 and verify the startup banner lists the channel. This flag trusts the local lb server
 to inject events into the session. See the [Claude Code channel reference](https://code.claude.com/docs/en/channels-reference).
 
+Only the interactive terminal CLI delivers channel events. The VS Code chat panel
+runs Claude Code headless and drops them, even when the flag is passed. lb therefore
+does not advertise the channel when `CLAUDE_CODE_ENTRYPOINT=claude-vscode`, and
+the panel uses `job_wait` instead. For wake-ups in VS Code, start the CLI with the
+flag in its integrated terminal.
+
 When `run_job` returns a pending job, that Claude Code connection receives one
 `notifications/claude/channel` event on success or failure. The event carries only
 the job ID and status. Fetch the answer with `job_result`. Synchronous results do

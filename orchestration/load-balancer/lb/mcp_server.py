@@ -50,6 +50,16 @@ def _nested() -> bool:
     except ValueError:
         return False
 
+
+# Claude Code hosts that run the CLI headless: they drop channel events even when
+# the session loads the channel, so lb must not promise one there.
+_HEADLESS_ENTRYPOINTS = {"claude-vscode"}
+
+
+def _channel_capable(client: str) -> bool:
+    return (not _nested() and client in {"claude-code", "claude code", "claude-cli"}
+            and os.environ.get("CLAUDE_CODE_ENTRYPOINT", "") not in _HEADLESS_ENTRYPOINTS)
+
 PREFS_SCHEMA = {
     "type": "object",
     "description": ("Platform -> models in order of preference; a model may end in :effort "
@@ -216,7 +226,7 @@ def _handle(msg: dict) -> None:
         if method == "initialize":
             caps = {"tools": {}}
             client = (params.get("clientInfo") or {}).get("name", "").lower()
-            _channel = not _nested() and client in {"claude-code", "claude code", "claude-cli"}
+            _channel = _channel_capable(client)
             if _channel:
                 caps["experimental"] = {"claude/channel": {}}
             result = {"protocolVersion": params.get("protocolVersion", PROTOCOL_VERSION),
